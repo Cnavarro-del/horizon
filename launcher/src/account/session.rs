@@ -5,6 +5,8 @@ use std::fs::{File, OpenOptions};
 use std::sync::MutexGuard;
 use std::time::{Duration, Instant};
 
+use crate::ely_by::{self, ElyByEndpoints, ElyBySecrets};
+
 /// Public progress only; no account credentials or provider response bodies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -25,7 +27,7 @@ impl Phase {
         match self {
             Self::Queued => "Waiting for account access…",
             Self::Keychain => "Reading keychain…",
-            Self::Microsoft => "Renewing Microsoft sign-in…",
+            Self::Microsoft => "Renewing Ely.By sign-in…",
             Self::Xbox => "Signing in to Xbox Live…",
             Self::Minecraft => "Getting Minecraft session…",
             Self::Ownership => "Checking Minecraft ownership…",
@@ -79,23 +81,23 @@ impl Status {
         }
     }
 
-    fn from_secrets(secrets: Option<&Secrets>) -> Self {
+    fn from_secrets(secrets: Option<&ElyBySecrets>) -> Self {
         let state = match secrets {
             None => State::SignInRequired,
-            Some(s) if s.sign_in_required => State::SignInRequired,
+            Some(s) if s.is_expired(0) => State::SignInRequired,
             Some(s) if !s.owns => State::OwnershipRequired,
-            Some(s) if s.minecraft_expires_at <= now() + RENEW_BEFORE => State::NeedsRefresh,
+            Some(s) if s.is_expired(super::RENEW_BEFORE) => State::NeedsRefresh,
             Some(_) => State::Ready,
         };
         let mut status = Self {
             state,
-            expires_at: secrets.map(|s| s.minecraft_expires_at),
+            expires_at: secrets.map(|s| s.expires_at),
             message: String::new(),
         };
         status.message = match state {
             State::SignInRequired => "Sign in again in your browser.".into(),
             State::OwnershipRequired => {
-                "Check Minecraft: Java Edition ownership and your profile at minecraft.net.".into()
+                "Check Minecraft: Java Edition ownership and your profile.".into()
             }
             _ => status.label().into(),
         };
@@ -186,7 +188,7 @@ pub(super) fn lock_within(
     })
 }
 
-fn read(store: &dyn SecretStore, uuid: &str) -> Result<Option<Secrets>, String> {
+fn read(store: &dyn SecretStore, uuid: &str) -> Result<Option<ElyBySecrets>, String> {
     store
         .get(uuid)
         .map_err(|_| "Could not read the keychain. Unlock it and retry.".to_string())?
@@ -240,8 +242,7 @@ pub fn refresh_with_progress(who: &str, progress: &dyn Fn(Phase)) -> Result<Stat
         .cloned()
         .ok_or("That account isn't signed in.")?;
     Ok(refresh_account(
-        &Endpoints::live(),
-        client_id().as_deref(),
+        &ElyByEndpoints::live(),
         store(),
         &account,
         &Accounts::path(),
@@ -251,19 +252,17 @@ pub fn refresh_with_progress(who: &str, progress: &dyn Fn(Phase)) -> Result<Stat
 
 #[cfg(test)]
 pub(super) fn refresh_with(
-    ep: &Endpoints,
-    client_id: Option<&str>,
+    ep: &ElyByEndpoints,
     store: &dyn SecretStore,
     account: &Account,
     accounts: &Path,
 ) -> Status {
-    refresh_account(ep, client_id, store, account, accounts, &|_| {})
+    refresh_account(ep, store, account, accounts, &|_| {})
 }
 
 /// `accounts`: the accounts.json a renewed name or skin is saved to (`Accounts::path()`).
 pub(super) fn refresh_account(
-    ep: &Endpoints,
-    client_id: Option<&str>,
+    ep: &ElyByEndpoints,
     store: &dyn SecretStore,
     account: &Account,
     accounts: &Path,
@@ -279,7 +278,7 @@ pub(super) fn refresh_account(
         let before =
             serde_json::to_string(&secrets).map_err(|_| "Could not read the saved sign-in.")?;
         let (mut status, secrets) =
-            match check_with(ep, client_id, account, secrets, true, progress) {
+            match check_with(ep, account, secrets, true, progress) {
                 Check::Owns(renewed, s) => {
                     // A new name or skin goes to accounts.json, as launch() saves it, so the
                     // row and its profile head follow the refresh, not the next Play.
@@ -297,7 +296,7 @@ pub(super) fn refresh_account(
                 Check::DoesNot(s) => (Status::from_secrets(Some(&s)), s),
                 Check::NoAnswer(e, s) => {
                     let mut status = Status::from_secrets(Some(&s));
-                    if !s.sign_in_required {
+                    if !s.is_expired(0) {
                         status.state = State::Retry;
                     }
                     status.message = e;
@@ -329,8 +328,7 @@ pub fn renew_for_game(dir: &Path, who: &str) -> Result<PathBuf, Status> {
         .cloned()
         .ok_or_else(|| Status::from_secrets(None))?;
     renew_for_game_with(
-        &Endpoints::live(),
-        client_id().as_deref(),
+        &ElyByEndpoints::live(),
         store(),
         &account,
         &Accounts::path(),
@@ -339,14 +337,13 @@ pub fn renew_for_game(dir: &Path, who: &str) -> Result<PathBuf, Status> {
 }
 
 pub(super) fn renew_for_game_with(
-    ep: &Endpoints,
-    client_id: Option<&str>,
+    ep: &ElyByEndpoints,
     store: &dyn SecretStore,
     account: &Account,
     accounts: &Path,
     dir: &Path,
 ) -> Result<PathBuf, Status> {
-    let status = refresh_account(ep, client_id, store, account, accounts, &|_| {});
+    let status = refresh_account(ep, store, account, accounts, &|_| {});
     if status.state != State::Ready {
         return Err(status);
     }
@@ -357,23 +354,21 @@ pub(super) fn renew_for_game_with(
     write_session_file(dir, account, &secrets).map_err(|e| Status::failed(&e))
 }
 
-/// Mojang's session server: what an online-mode server asks to check that a player is who they
+/// Ely.By session server: what an online-mode server asks to check that a player is who they
 /// say (`hasJoined`), after the client said so (`join`).
-pub const SESSION_SERVER: &str = "https://sessionserver.mojang.com";
+pub const SESSION_SERVER: &str = "https://session.ely.by";
 
 /// Prove to a service that `who` owns their Minecraft account the way a client proves it to an
-/// online-mode server: tell Mojang's session server that this account joins `server_id`, a
-/// one-time value the service chose. The service then asks Mojang (`hasJoined`) and never sees
-/// the account's token, which only goes to Mojang.
+/// online-mode server: tell Ely.By session server that this account joins `server_id`, a
+/// one-time value the service chose. The service then asks Ely.By (`hasJoined`) and never sees
+/// the account's token, which only goes to Ely.By.
 pub fn join_server(who: &str, server_id: &str) -> Result<(), String> {
     let account = Accounts::load()
         .find(who)
         .cloned()
         .ok_or("Sign in with a Minecraft account first.")?;
     join_server_with(
-        &Endpoints::live(),
-        SESSION_SERVER,
-        client_id().as_deref(),
+        &ElyByEndpoints::live(),
         store(),
         &account,
         &Accounts::path(),
@@ -382,15 +377,13 @@ pub fn join_server(who: &str, server_id: &str) -> Result<(), String> {
 }
 
 pub(super) fn join_server_with(
-    ep: &Endpoints,
-    session: &str,
-    client_id: Option<&str>,
+    ep: &ElyByEndpoints,
     store: &dyn SecretStore,
     account: &Account,
     accounts: &Path,
     server_id: &str,
 ) -> Result<(), String> {
-    let status = refresh_account(ep, client_id, store, account, accounts, &|_| {});
+    let status = refresh_account(ep, store, account, accounts, &|_| {});
     if status.state != State::Ready {
         return Err(status.message);
     }
@@ -398,19 +391,8 @@ pub(super) fn join_server_with(
         let _operation = lock(store)?;
         read(store, &account.uuid)?.ok_or("Sign in with a Minecraft account first.")?
     };
-    let body = json!({
-        "accessToken": secrets.minecraft_token,
-        "selectedProfile": account.uuid,
-        "serverId": server_id,
-    });
-    let url = format!("{session}/session/minecraft/join");
-    match send(
-        request_to("POST", &url),
-        Some(Body::Json(body)),
-        "Mojang's session server",
-    )? {
-        (200..=299, _) => Ok(()),
-        (403, _) => Err("Mojang could not confirm your account. Sign in again and retry.".into()),
-        _ => Err("Mojang's session server is not answering. Try again later.".into()),
-    }
+    ely_by_join_server(ep, &secrets.access_token, &secrets.selected_profile, server_id)
 }
+
+#[cfg(test)]
+mod tests;

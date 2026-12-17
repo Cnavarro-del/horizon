@@ -122,10 +122,14 @@ enum ServersCmd {
 enum AccountCmd {
     /// The signed-in accounts and which one plays
     List,
-    /// Sign in with a Microsoft account in your browser (device code). Play needs one that owns
+    /// Sign in with an Ely.By account (username/password). Play needs one that owns
     /// Minecraft: Java Edition
     SignIn {
-        /// Sign this account (name or UUID) in again: another Microsoft account is refused and
+        /// Username for Ely.By authentication
+        username: String,
+        /// Password for Ely.By authentication
+        password: String,
+        /// Sign this account (name or UUID) in again: another Ely.By account is refused and
         /// who plays stays the same
         #[arg(long = "for")]
         target: Option<String>,
@@ -2098,7 +2102,7 @@ fn account_command(action: AccountCmd, as_json: bool) -> Result<(), String> {
                         "selected": accounts.selected.as_ref() == Some(&a.uuid),
                         "authentication": account::session::status(account::store(), &a.uuid),
                     })).collect::<Vec<_>>(),
-                    "sign_in_configured": account::client_id().is_some(),
+                    "sign_in_configured": account::ely_by_auth_url().is_some(),
                     "owner": accounts.has_owner(account::store()),
                 }));
             } else if accounts.accounts.is_empty() {
@@ -2149,24 +2153,20 @@ fn account_command(action: AccountCmd, as_json: bool) -> Result<(), String> {
                 (Err(status), false) => return Err(status.message),
             }
         }
-        AccountCmd::SignIn { target: Some(who) } => {
+        AccountCmd::SignIn { username, password, target: Some(who) } => {
             let a = find(&accounts, &who)?;
-            let sign_in = account::SignIn::start_for(a.clone());
+            let sign_in = account::SignIn::start_for(a.clone(), username, password);
             let mut shown = false;
             let signed_in = loop {
                 match sign_in.state() {
-                    account::SignInState::Code(code) if !shown => {
+                    account::SignInState::Authenticating if !shown => {
                         shown = true;
                         if as_json {
                             json(serde_json::json!({
-                                "link": code.verification_uri,
-                                "code": code.user_code,
+                                "status": "authenticating",
                             }));
                         } else {
-                            eprintln!(
-                                "To sign {} in again, open {} in a browser and enter the code {}",
-                                a.name, code.verification_uri, code.user_code
-                            );
+                            eprintln!("Authenticating {} with Ely.By...", a.name);
                         }
                     }
                     account::SignInState::Done(result) => break result?,
@@ -2180,21 +2180,18 @@ fn account_command(action: AccountCmd, as_json: bool) -> Result<(), String> {
                 println!("Signed in as {} again.", signed_in.name);
             }
         }
-        AccountCmd::SignIn { target: None } => {
+        AccountCmd::SignIn { username, password, target: None } => {
             // Through `SignIn` like the targeted path: it reloads the accounts
             // under the account lock when the browser approves, so accounts
             // signed in/out or selected meanwhile (GUI, another CLI) survive.
             // Adding to the copy loaded at entry here would save it stale.
-            let sign_in = account::SignIn::start();
+            let sign_in = account::SignIn::start(username, password);
             let mut shown = false;
             let signed_in = loop {
                 match sign_in.state() {
-                    account::SignInState::Code(code) if !shown => {
+                    account::SignInState::Authenticating if !shown => {
                         shown = true;
-                        eprintln!(
-                            "To sign in, open {} in a browser and enter the code {}",
-                            code.verification_uri, code.user_code
-                        );
+                        eprintln!("Authenticating with Ely.By...");
                     }
                     account::SignInState::Done(result) => break result?,
                     _ => {}

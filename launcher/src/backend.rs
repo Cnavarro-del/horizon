@@ -2243,7 +2243,6 @@ fn download_for_owner(
     // Any account that owns the game may download it (`launch`), not only the one that plays.
     let pass = account::launch(
         &account::Endpoints::live(),
-        account::client_id().as_deref(),
         account::store(),
         &mut accounts,
     );

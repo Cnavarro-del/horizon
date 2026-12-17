@@ -38,14 +38,14 @@ impl Launcher {
     pub(crate) fn owner_screen(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
         let t = self.theme;
         let n = t.night;
-        let configured = account::client_id().is_some();
+        let configured = account::ely_by_auth_url().is_some();
         // The screenshot preview shows a code without asking Microsoft for one.
         let state = match &self.sign_in_state {
-            _ if sign_in_preview() => Shown::Code("https://www.microsoft.com/link", "K7Q-4MXR"),
+            _ if sign_in_preview() => Shown::Code("https://auth.ely.by", "PREVIEW"),
             _ if !configured => Shown::Error(tr(account::NOT_CONFIGURED)),
-            Some(SignInState::Starting) => Shown::Starting("Asking Microsoft…"),
+            Some(SignInState::Starting) => Shown::Starting("Starting authentication…"),
+            Some(SignInState::Authenticating) => Shown::Starting("Authenticating with Ely.By…"),
             Some(SignInState::Working(phase)) => Shown::Starting(phase.label()),
-            Some(SignInState::Code(code)) => Shown::Code(&code.verification_uri, &code.user_code),
             Some(SignInState::Done(Err(e))) => Shown::Error(e),
             Some(SignInState::Done(Ok(_))) | None => Shown::Idle,
         };

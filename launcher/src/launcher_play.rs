@@ -957,26 +957,22 @@ impl Launcher {
         });
     }
 
-    /// Generic Add account and targeted re-sign-in share the launcher-owned device-code flow.
+    /// Generic Add account and targeted re-sign-in share the Ely.By username/password flow.
     pub(crate) fn start_sign_in(&mut self) {
-        self.begin_sign_in(None);
+        self.begin_sign_in(None, String::new(), String::new());
     }
 
     pub(crate) fn re_sign_in(&mut self, uuid: &str) {
         if let Some(account) = self.accounts.find(uuid).cloned() {
-            self.begin_sign_in(Some(account));
+            self.begin_sign_in(Some(account), String::new(), String::new());
         }
     }
 
-    pub(crate) fn begin_sign_in(&mut self, target: Option<account::Account>) {
+    pub(crate) fn begin_sign_in(&mut self, target: Option<account::Account>, username: String, password: String) {
         self.cancel_sign_in();
-        // The code page offers a private window: find the default browser meanwhile.
-        std::thread::spawn(|| {
-            horizon_launcher::private_window::detected();
-        });
         self.sign_in = Some(match &target {
-            Some(account) => SignIn::start_for(account.clone()),
-            None => SignIn::start(),
+            Some(account) => SignIn::start_for(account.clone(), username, password),
+            None => SignIn::start(username, password),
         });
         self.sign_in_target = target;
         self.sign_in_state = Some(SignInState::Starting);

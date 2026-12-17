@@ -1,6 +1,6 @@
-//! Microsoft account sign-in (docs/microsoft-account.md): the OAuth device-code flow, then Xbox
-//! Live, XSTS and the Minecraft services, the game ownership check and the profile. Secrets (the
-//! Microsoft refresh token, the Minecraft access token, the last ownership answer) live in the OS
+//! Ely.By authentication (Yggdrasil-compatible): username/password auth, token refresh,
+//! profile fetching, and ownership check. Compatible with Ely.By and other Yggdrasil auth servers.
+//! Secrets (the Ely.By access token, client token, selected profile) live in the OS
 //! keychain, or in a file only the player can read where there is none; accounts.json keeps only
 //! names and UUIDs. The game gets the session in a file it
 //! reads once (`--session-file`), never on its command line. Tokens never reach logs, errors or
@@ -10,8 +10,8 @@
 //! Minecraft: Java Edition, as other launchers do, and the game plays as the selected account.
 //! The game binary itself, its harnesses and the servers don't go through the launcher's gate.
 //!
-//! The Azure app (client ID) is Horizon's own and is configuration: `HORIZON_MSA_CLIENT_ID` at
-//! build time, or at run time to override it. Without one, sign-in says it is not configured.
+//! The Ely.By auth server URL is configuration: `HORIZON_ELY_BY_AUTH_URL` at build time,
+//! or at run time to override it. Defaults to https://auth.ely.by.
 pub mod session;
 
 use serde_json::{json, Value};
@@ -20,60 +20,30 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use crate::ely_by::{self, ElyByEndpoints, ElyByError, ElyBySecrets, Profile as ElyByProfile};
 
 /// The keychain service name every secret is stored under.
 pub const SERVICE: &str = "dev.playhorizon.launcher";
-const SCOPE: &str = "XboxLive.signin offline_access";
-pub const NOT_CONFIGURED: &str = "This build of the launcher has no Microsoft sign-in (HORIZON_MSA_CLIENT_ID), so it can't start the game.";
+pub const NOT_CONFIGURED: &str = "This build of the launcher has no Ely.By auth server configured (HORIZON_ELY_BY_AUTH_URL).";
 /// What every Play says while no account in the launcher owns the game.
 pub const NEEDS_OWNER: &str =
-    "Sign in with a Microsoft account that owns Minecraft: Java Edition to play";
+    "Sign in with an Ely.By account that owns Minecraft: Java Edition to play";
 const DOES_NOT_OWN: &str = "This account doesn't own Minecraft: Java Edition.";
 const NO_PROFILE: &str =
-    "This account has no Minecraft profile yet. Create one at minecraft.net, then sign in again.";
+    "This account has no Minecraft profile yet. Create one on the Ely.By server, then sign in again.";
 const OTHER_PROFILE: &str =
-    "The Microsoft account now has another Minecraft profile. Sign in again.";
-const SIGN_IN_AGAIN: &str = "Your Microsoft sign-in expired. Sign in again.";
+    "The Ely.By account now has another Minecraft profile. Sign in again.";
+const SIGN_IN_AGAIN: &str = "Your Ely.By sign-in expired. Sign in again.";
 /// The Minecraft token is renewed when it has less than this left.
 const RENEW_BEFORE: u64 = 3600;
 
-/// The configured Azure app, if any: the run-time variable wins over the build-time one, and an
-/// empty value means none.
-pub fn client_id() -> Option<String> {
-    std::env::var("HORIZON_MSA_CLIENT_ID")
-        .ok()
-        .or_else(|| option_env!("HORIZON_MSA_CLIENT_ID").map(str::to_owned))
-        .map(|id| id.trim().to_owned())
-        .filter(|id| !id.is_empty())
+/// The configured Ely.By auth server URL, if any.
+pub fn ely_by_auth_url() -> Option<String> {
+    crate::ely_by::auth_server_url()
 }
 
-/// Where the requests go: the real services, or a mock in tests.
-#[derive(Clone, Debug)]
-pub struct Endpoints {
-    /// The OAuth 2.0 v2 endpoints for personal accounts (`…/devicecode`, `…/token`).
-    pub microsoft: String,
-    pub xbox_user: String,
-    pub xsts: String,
-    /// api.minecraftservices.com.
-    pub minecraft: String,
-}
-
-impl Endpoints {
-    pub fn live() -> Self {
-        // Development builds only: `HORIZON_MSA_MICROSOFT_ENDPOINT` points the device-code and
-        // token requests at a local mock, to see and screenshot the sign-in panel.
-        let microsoft = std::env::var("HORIZON_MSA_MICROSOFT_ENDPOINT")
-            .ok()
-            .filter(|_| cfg!(debug_assertions))
-            .unwrap_or_else(|| "https://login.microsoftonline.com/consumers/oauth2/v2.0".into());
-        Self {
-            microsoft,
-            xbox_user: "https://user.auth.xboxlive.com/user/authenticate".into(),
-            xsts: "https://xsts.auth.xboxlive.com/xsts/authorize".into(),
-            minecraft: "https://api.minecraftservices.com".into(),
-        }
-    }
-}
+/// Where the requests go: the real Ely.By services, or a mock in tests.
+pub type Endpoints = ElyByEndpoints;
 
 /// Orders resolved addresses so the two families alternate, the first one's address first (the
 /// order RFC 8305 asks a client to try them in). A host whose IPv6 route is dead then costs one
@@ -134,6 +104,12 @@ struct Request {
 /// A request's last lookup: the host name it was for and the addresses it returned. None after a
 /// lookup failed, so a redirect's failed lookup leaves nothing of the one before it.
 type Resolved = std::sync::Arc<Mutex<Option<(String, Vec<std::net::IpAddr>)>>>;
+
+/// Request body type for HTTP requests.
+enum Body<'a> {
+    Form(Vec<(&'a str, &'a str)>),
+    Json(Value),
+}
 
 impl Request {
     fn set(self, header: &str, value: &str) -> Self {
@@ -410,11 +386,6 @@ fn reason(
     })
 }
 
-enum Body<'a> {
-    Form(Vec<(&'a str, &'a str)>),
-    Json(Value),
-}
-
 fn str_field(v: &Value, key: &str) -> Option<String> {
     v.get(key).and_then(Value::as_str).map(str::to_owned)
 }
@@ -425,380 +396,73 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-// ----- The device-code flow ----------------------------------------------------------------------
-
-/// What the player types at the verification page.
-#[derive(Clone, PartialEq)]
-pub struct DeviceCode {
-    pub user_code: String,
-    pub verification_uri: String,
-    pub interval: u64,
-    pub expires_at: u64,
-    device_code: String,
-}
-
-impl std::fmt::Debug for DeviceCode {
-    // The device code can be traded for tokens once the player approves: never shown.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DeviceCode")
-            .field("user_code", &self.user_code)
-            .field("verification_uri", &self.verification_uri)
-            .finish_non_exhaustive()
-    }
-}
-
-/// The Microsoft tokens; the access token only lasts for the Xbox step.
-pub struct MsTokens {
-    access: String,
-    refresh: String,
-}
-
-impl std::fmt::Debug for MsTokens {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("MsTokens(<hidden>)")
-    }
-}
-
-pub enum Poll {
-    Pending,
-    /// The server asked to poll less often: wait 5 s more.
-    SlowDown,
-    /// No answer: the player may still be in the browser, so the wait goes on, less often
-    /// (RFC 8628 §3.5). The text is the card if the code runs out.
-    Unreachable(String),
-    /// The service was busy (429, 5xx, with or without an OAuth `error`): wait longer, as for
-    /// `Unreachable`, but an expiry after it still says the code expired.
-    Busy,
-    Done(MsTokens),
-}
-
-pub fn device_code(ep: &Endpoints, client_id: &str) -> Result<DeviceCode, String> {
-    let (status, v) = send(
-        request_to("POST", &format!("{}/devicecode", ep.microsoft)),
-        Some(Body::Form(vec![("client_id", client_id), ("scope", SCOPE)])),
-        "Microsoft",
-    )?;
-    match (
-        status,
-        str_field(&v, "user_code"),
-        str_field(&v, "device_code"),
-    ) {
-        (200, Some(user_code), Some(device_code)) => Ok(DeviceCode {
-            user_code,
-            verification_uri: str_field(&v, "verification_uri")
-                .unwrap_or_else(|| "https://www.microsoft.com/link".into()),
-            interval: v
-                .get("interval")
-                .and_then(Value::as_u64)
-                .unwrap_or(5)
-                .clamp(1, 60),
-            // The service's numbers, bounded: Instant + a huge interval panics the sign-in thread.
-            expires_at: now().saturating_add(
-                v.get("expires_in")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(900)
-                    .min(3600),
-            ),
-            device_code,
-        }),
-        _ => Err(oauth_error(&v)),
-    }
-}
-
-/// The OAuth error codes as messages for the player.
-fn oauth_error(v: &Value) -> String {
-    match v.get("error").and_then(Value::as_str) {
-        Some("authorization_declined") => "Sign-in was declined in the browser.".into(),
-        Some("expired_token") => "The sign-in code expired. Start again.".into(),
-        Some("bad_verification_code") => "The sign-in code was not recognised. Start again.".into(),
-        Some("invalid_grant") => SIGN_IN_AGAIN.into(),
-        Some("invalid_client" | "unauthorized_client") => {
-            "Microsoft refused this launcher's app registration (client ID).".into()
-        }
-        // Any other code is the server's text: it reaches neither the card nor the log.
-        Some(_) | None => "Microsoft sign-in failed.".into(),
-    }
-}
-
-/// One poll of the token endpoint while the player signs in.
-pub fn poll(ep: &Endpoints, client_id: &str, code: &DeviceCode) -> Result<Poll, String> {
-    let sent = send(
-        request_to("POST", &format!("{}/token", ep.microsoft)),
-        Some(Body::Form(vec![
-            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-            ("client_id", client_id),
-            ("device_code", &code.device_code),
-        ])),
-        "Microsoft",
-    );
-    let (status, v) = match sent {
-        Ok(answer) => answer,
-        Err(unreachable) => return Ok(Poll::Unreachable(unreachable)),
-    };
-    match v.get("error").and_then(Value::as_str) {
-        Some("authorization_pending") => return Ok(Poll::Pending),
-        Some("slow_down") => return Ok(Poll::SlowDown),
-        // Microsoft's busy answers usually carry an `error` (temporarily_unavailable,
-        // server_error); real OAuth refusals come back as 400/401.
-        _ if status == 429 || status >= 500 => return Ok(Poll::Busy),
-        _ => {}
-    }
-    ms_tokens(status, &v).map(Poll::Done)
-}
-
-fn ms_tokens(status: u16, v: &Value) -> Result<MsTokens, String> {
-    match (
-        status,
-        str_field(v, "access_token"),
-        str_field(v, "refresh_token"),
-    ) {
-        (200, Some(access), Some(refresh)) => Ok(MsTokens { access, refresh }),
-        _ => Err(oauth_error(v)),
-    }
-}
-
-/// Wait for the player to finish in the browser, polling as asked, until the code expires or
-/// `cancelled` says stop.
-pub fn wait_for_sign_in(
+/// Authenticate with username and password against Ely.By.
+/// Returns the authenticate response with access token, client token, and profiles.
+pub fn ely_by_authenticate(
     ep: &Endpoints,
-    client_id: &str,
-    code: &DeviceCode,
-    cancelled: &dyn Fn() -> bool,
-) -> Result<MsTokens, String> {
-    // The interval Microsoft asked for, raised by slow_down; failed polls back off from it and a
-    // pending answer returns to it, so a sign-in finished in the browser is noticed soon.
-    let mut base = code.interval;
-    let mut interval = base;
-    // The last poll's failure, shown instead of "expired" when the code runs out after it.
-    let mut failed = None;
-    loop {
-        let until = std::time::Instant::now() + Duration::from_secs(interval);
-        while std::time::Instant::now() < until {
-            if cancelled() {
-                return Err("Sign-in cancelled.".into());
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        if now() > code.expires_at {
-            return Err(failed.unwrap_or_else(|| "The sign-in code expired. Start again.".into()));
-        }
-        match poll(ep, client_id, code)? {
-            Poll::Pending => {
-                failed = None;
-                interval = base;
-            }
-            Poll::SlowDown => {
-                failed = None;
-                base = (base + 5).min(60);
-                interval = base;
-            }
-            Poll::Unreachable(why) => {
-                failed = Some(why);
-                interval = (interval * 2).min(60);
-            }
-            Poll::Busy => {
-                failed = None;
-                interval = (interval * 2).min(60);
-            }
-            Poll::Done(tokens) => return Ok(tokens),
-        }
-    }
+    username: &str,
+    password: &str,
+) -> Result<ely_by::AuthenticateResponse, String> {
+    crate::ely_by::authenticate(ep, username, password)
+        .map_err(|e| e.to_string())
 }
 
-fn refresh_ms(ep: &Endpoints, client_id: &str, refresh: &str) -> Result<MsTokens, String> {
-    let (status, v) = send(
-        request_to("POST", &format!("{}/token", ep.microsoft)),
-        Some(Body::Form(vec![
-            ("grant_type", "refresh_token"),
-            ("client_id", client_id),
-            ("refresh_token", refresh),
-            ("scope", SCOPE),
-        ])),
-        "Microsoft",
-    )?;
-    ms_tokens(status, &v)
-}
-
-// ----- Xbox Live, XSTS, Minecraft ----------------------------------------------------------------
-
-/// The XSTS `XErr` codes, as the official launcher explains them.
-fn xsts_error(code: u64) -> String {
-    let code_str = code.to_string();
-    let args = [("code", code_str.as_str())];
-    match code {
-        2148916233 => crate::i18n::trf(
-            "This Microsoft account has no Xbox profile yet (error {code}). Sign in once at xbox.com to create one, then try again.",
-            &args,
-        ),
-        2148916235 => crate::i18n::trf(
-            "Xbox Live is not available in your country or region (error {code}).",
-            &args,
-        ),
-        2148916236 | 2148916237 => crate::i18n::trf(
-            "This account needs adult verification on xbox.com before it can play (error {code}).",
-            &args,
-        ),
-        2148916238 => crate::i18n::trf(
-            "This is a child account (error {code}): an adult needs to add this account to a Microsoft family in Microsoft family settings ({url}).",
-            &[
-                ("code", code_str.as_str()),
-                ("url", horizon_addresses::MICROSOFT_FAMILY),
-            ],
-        ),
-        _ => crate::i18n::trf("Xbox Live refused the sign-in (error {code}).", &args),
-    }
-}
-
-/// The Minecraft access token from the Microsoft one, through Xbox Live and XSTS.
-struct Minecraft {
-    token: String,
-    expires_at: u64,
-    xuid: Option<String>,
-}
-
-fn minecraft_login(
+/// Refresh an Ely.By access token.
+pub fn ely_by_refresh(
     ep: &Endpoints,
-    ms_access: &str,
-    progress: &dyn Fn(session::Phase),
-) -> Result<Minecraft, String> {
-    progress(session::Phase::Xbox);
-    let (status, xbl) = send(
-        request_to("POST", &ep.xbox_user),
-        Some(Body::Json(json!({
-            "Properties": {
-                "AuthMethod": "RPS",
-                "SiteName": "user.auth.xboxlive.com",
-                "RpsTicket": format!("d={ms_access}"),
-            },
-            "RelyingParty": "http://auth.xboxlive.com",
-            "TokenType": "JWT",
-        }))),
-        "Xbox Live",
-    )?;
-    let xbl_token = str_field(&xbl, "Token")
-        .filter(|_| status == 200)
-        .ok_or("Xbox Live refused the sign-in.")?;
-    let (status, xsts) = send(
-        request_to("POST", &ep.xsts),
-        Some(Body::Json(json!({
-            "Properties": { "SandboxId": "RETAIL", "UserTokens": [xbl_token] },
-            "RelyingParty": "rp://api.minecraftservices.com/",
-            "TokenType": "JWT",
-        }))),
-        "Xbox Live",
-    )?;
-    if let Some(code) = xsts.get("XErr").and_then(Value::as_u64) {
-        log_line(format_args!("Horizon: XSTS refused sign-in: XErr={code}"));
-        return Err(xsts_error(code));
-    }
-    let claims = xsts.pointer("/DisplayClaims/xui/0");
-    let (Some(xsts_token), Some(uhs)) = (
-        str_field(&xsts, "Token").filter(|_| status == 200),
-        claims.and_then(|c| str_field(c, "uhs")),
-    ) else {
-        return Err("Xbox Live refused the sign-in.".into());
-    };
-    let xuid = claims.and_then(|c| str_field(c, "xid"));
-    progress(session::Phase::Minecraft);
-    let (token, expires_in) = minecraft_token(ep, &format!("XBL3.0 x={uhs};{xsts_token}"))?;
-    Ok(Minecraft {
-        token,
-        expires_at: now().saturating_add(expires_in.min(7 * 86_400)),
-        xuid,
-    })
+    access_token: &str,
+    client_token: &str,
+    selected_profile: Option<&ElyByProfile>,
+) -> Result<ely_by::AuthenticateResponse, String> {
+    crate::ely_by::refresh(ep, access_token, client_token, selected_profile)
+        .map_err(|e| e.to_string())
 }
 
-/// The Minecraft access token and its lifetime from the XSTS one (`XBL3.0 x=<uhs>;<token>`).
-/// `launcher/login` first: a new account's token from `login_with_xbox` names no profile, so
-/// joining an online-mode server answers "Profile not found" (found and diagnosed by
-/// martipops). `login_with_xbox` stays the fallback, so a sign-in that worked before still does
-/// when the other refuses.
-fn minecraft_token(ep: &Endpoints, xtoken: &str) -> Result<(String, u64), String> {
-    let lifetime = |v: &Value| v.get("expires_in").and_then(Value::as_u64).unwrap_or(86400);
-    let launcher = send(
-        request_to("POST", &format!("{}/launcher/login", ep.minecraft)),
-        Some(Body::Json(
-            json!({ "xtoken": xtoken, "platform": "PC_LAUNCHER" }),
-        )),
-        "the Minecraft services",
-    );
-    if let Ok((200, v)) = &launcher {
-        if let Some(token) = str_field(v, "access_token") {
-            return Ok((token, lifetime(v)));
-        }
-    }
-    let (status, mc) = send(
-        request_to(
-            "POST",
-            &format!("{}/authentication/login_with_xbox", ep.minecraft),
-        ),
-        Some(Body::Json(json!({ "identityToken": xtoken }))),
-        "the Minecraft services",
-    )?;
-    match (status, str_field(&mc, "access_token")) {
-        (200, Some(token)) => Ok((token, lifetime(&mc))),
-        // New Azure apps are refused until Mojang approves them (Minecraft API access).
-        (403, _) => Err(
-            "The Minecraft services refused this launcher: its app is not approved by Mojang yet."
-                .into(),
-        ),
-        (429, _) => Err("Too many sign-ins in a short time. Wait a minute and try again.".into()),
-        _ => Err("The Minecraft services refused the sign-in.".into()),
-    }
+/// Validate an Ely.By access token (check if still valid).
+pub fn ely_by_validate(
+    ep: &Endpoints,
+    access_token: &str,
+    client_token: &str,
+) -> Result<bool, String> {
+    crate::ely_by::validate(ep, access_token, client_token)
+        .map_err(|e| e.to_string())
 }
 
-fn bearer(request: Request, token: &str) -> Request {
-    request.set("Authorization", &format!("Bearer {token}"))
+/// Check if the account owns Minecraft via Ely.By.
+pub fn ely_by_check_ownership(
+    ep: &Endpoints,
+    access_token: &str,
+) -> Result<bool, String> {
+    crate::ely_by::check_ownership(ep, access_token)
+        .map_err(|e| e.to_string())
 }
 
-enum ServiceError {
-    Unauthorized,
-    Other(String),
+/// Get profile textures (skins, capes) from the Ely.By session server.
+pub fn ely_by_get_profile(
+    ep: &Endpoints,
+    profile_id: &str,
+) -> Result<Value, String> {
+    crate::ely_by::get_profile(ep, profile_id)
+        .map_err(|e| e.to_string())
 }
 
-impl ServiceError {
-    fn into_message(self, unauthorized_msg: &str) -> String {
-        match self {
-            Self::Unauthorized => unauthorized_msg.into(),
-            Self::Other(msg) => msg,
-        }
-    }
+/// Convert Ely.By profile to launcher Account.
+pub fn ely_by_profile_to_account(
+    profile: &ElyByProfile,
+    user_props: Option<&[crate::ely_by::UserProperty]>,
+) -> Account {
+    crate::ely_by::profile_to_account(profile, user_props)
 }
 
-impl From<String> for ServiceError {
-    fn from(msg: String) -> Self {
-        Self::Other(msg)
-    }
-}
-
-/// Whether the account owns Minecraft: Java Edition (Game Pass included).
-fn owns_game(ep: &Endpoints, token: &str) -> Result<bool, ServiceError> {
-    let (status, v) = send(
-        bearer(
-            request_to("GET", &format!("{}/entitlements/mcstore", ep.minecraft)),
-            token,
-        ),
-        None,
-        "the Minecraft services",
-    )?;
-    if status == 401 {
-        return Err(ServiceError::Unauthorized);
-    }
-    if status != 200 {
-        return Err(ServiceError::Other(
-            "Could not check which games this account owns.".into(),
-        ));
-    }
-    Ok(v.get("items")
-        .and_then(Value::as_array)
-        .is_some_and(|items| {
-            items.iter().any(|i| {
-                matches!(
-                    i.get("name").and_then(Value::as_str),
-                    Some("game_minecraft" | "product_minecraft")
-                )
-            })
-        }))
+/// Join a server (for online-mode server authentication) via Ely.By.
+pub fn ely_by_join_server(
+    ep: &Endpoints,
+    access_token: &str,
+    selected_profile: &ElyByProfile,
+    server_id: &str,
+) -> Result<(), String> {
+    crate::ely_by::join_server(ep, access_token, selected_profile, server_id)
+        .map_err(|e| e.to_string())
 }
 
 /// A Minecraft profile, as the launcher shows and remembers it (no secrets).
@@ -814,217 +478,153 @@ pub struct Account {
     pub cape: Option<String>,
 }
 
-/// The profile; none when the account has none (it doesn't own the game, or never made one).
-fn profile(ep: &Endpoints, token: &str) -> Result<Option<Account>, ServiceError> {
-    let (status, v) = send(
-        bearer(
-            request_to("GET", &format!("{}/minecraft/profile", ep.minecraft)),
-            token,
-        ),
-        None,
-        "the Minecraft services",
-    )?;
-    if status == 401 {
-        return Err(ServiceError::Unauthorized);
-    }
-    if status == 404 {
-        return Ok(None);
-    }
-    let (Some(uuid), Some(name)) = (str_field(&v, "id"), str_field(&v, "name")) else {
-        return Err(ServiceError::Other(
-            "Could not read the Minecraft profile.".into(),
-        ));
-    };
-    let active = |key: &str| {
-        v.get(key)
-            .and_then(Value::as_array)
-            .and_then(|list| {
-                list.iter()
-                    .find(|s| s.get("state").and_then(Value::as_str) == Some("ACTIVE"))
-            })
-            .cloned()
-    };
-    Ok(Some(Account {
-        uuid: uuid.replace('-', "").to_lowercase(),
-        name,
-        skin: active("skins").and_then(|s| {
-            Some((
-                str_field(&s, "url")?,
-                str_field(&s, "variant")
-                    .unwrap_or_else(|| "CLASSIC".into())
-                    .to_lowercase(),
-            ))
-        }),
-        cape: active("capes").and_then(|c| str_field(&c, "url")),
-    }))
-}
+/// What the keychain keeps for one Ely.By account.
+pub type Secrets = ElyBySecrets;
 
-/// What the keychain keeps for one account.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub struct Secrets {
-    refresh_token: String,
-    #[serde(default)]
-    sign_in_required: bool,
-    minecraft_token: String,
-    minecraft_expires_at: u64,
-    #[serde(default)]
-    xuid: Option<String>,
-    /// The last answer the Minecraft services gave: whether the account owns the game. It is
-    /// kept here, beside the tokens, so that no plain file can say yes. Accounts saved before it
-    /// existed passed the same check at sign-in, which refuses everyone else.
-    #[serde(default = "owned_at_sign_in")]
-    owns: bool,
-}
 fn owned_at_sign_in() -> bool {
     true
 }
-impl std::fmt::Debug for Secrets {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Secrets(<hidden>)")
-    }
-}
 
-/// From Microsoft tokens to a ready account: Xbox, XSTS, Minecraft, ownership, profile.
-pub fn finish_sign_in(ep: &Endpoints, ms: MsTokens) -> Result<(Account, Secrets), String> {
-    finish_sign_in_with_progress(ep, ms, &|_| {})
+/// From Ely.By authentication response to a ready account.
+pub fn finish_sign_in(ep: &Endpoints, resp: ely_by::AuthenticateResponse) -> Result<(Account, ElyBySecrets), String> {
+    finish_sign_in_with_progress(ep, resp, &|_| {})
 }
 
 pub fn finish_sign_in_with_progress(
     ep: &Endpoints,
-    ms: MsTokens,
+    resp: ely_by::AuthenticateResponse,
     progress: &dyn Fn(session::Phase),
-) -> Result<(Account, Secrets), String> {
-    let mc = minecraft_login(ep, &ms.access, progress)?;
+) -> Result<(Account, ElyBySecrets), String> {
     progress(session::Phase::Ownership);
-    if !owns_game(ep, &mc.token)
-        .map_err(|e| e.into_message("Could not check which games this account owns."))?
-    {
+    let owns = ely_by_check_ownership(ep, &resp.access_token).map_err(|e| e.to_string())?;
+    if !owns {
         return Err(DOES_NOT_OWN.into());
     }
     progress(session::Phase::Profile);
-    let account = profile(ep, &mc.token)
-        .map_err(|e| e.into_message("Could not read the Minecraft profile."))?
-        .ok_or(NO_PROFILE)?;
-    Ok((account, Secrets::new(ms.refresh, mc)))
-}
-
-impl Secrets {
-    fn new(refresh_token: String, mc: Minecraft) -> Self {
-        Self {
-            refresh_token,
-            sign_in_required: false,
-            minecraft_token: mc.token,
-            minecraft_expires_at: mc.expires_at,
-            xuid: mc.xuid,
-            owns: true,
-        }
+    // Get profile from session server
+    let profile_resp = ely_by_get_profile(ep, &resp.access_token)
+        .map_err(|e| e.to_string())?;
+    let profile_id = str_field(&profile_resp, "id").unwrap_or_default();
+    let profile_name = str_field(&profile_resp, "name").unwrap_or_default();
+    if profile_id.is_empty() || profile_name.is_empty() {
+        return Err(NO_PROFILE.into());
     }
+    let profile = ElyByProfile {
+        id: profile_id,
+        name: profile_name,
+    };
+    let account = ely_by_profile_to_account(&profile, resp.user.as_ref().map(|u| u.properties.as_slice()));
+    let secrets = ElyBySecrets::new(resp, 24 * 3600);
+    Ok((account, secrets))
 }
 
-/// What asking the Minecraft services again found for one account.
+/// What asking the Ely.By services again found for one account.
 enum Check {
     /// It owns the game: its profile as it is now (the name may have changed) and its tokens.
-    Owns(Account, Secrets),
+    Owns(Account, ElyBySecrets),
     /// The services said it doesn't own the game (or has no profile any more).
-    DoesNot(Secrets),
+    DoesNot(ElyBySecrets),
     /// No answer (no network, a sign-in that can't be renewed): the last answer stands.
-    NoAnswer(String, Secrets),
+    NoAnswer(String, ElyBySecrets),
 }
 
-/// Asks whether `account` owns the game, with a Minecraft token renewed through the refresh token
-/// first when it has less than an hour left. The secrets come back renewed whatever the answer.
-fn check(ep: &Endpoints, client_id: Option<&str>, account: &Account, secrets: Secrets) -> Check {
-    check_with(ep, client_id, account, secrets, false, &|_| {})
+/// Asks whether `account` owns the game, with an Ely.By token renewed first when it has less than an hour left.
+/// The secrets come back renewed whatever the answer.
+fn check(ep: &Endpoints, account: &Account, secrets: ElyBySecrets) -> Check {
+    check_with(ep, account, secrets, false, &|_| {})
 }
 
 fn renew_secrets(
     ep: &Endpoints,
-    client_id: Option<&str>,
-    secrets: &mut Secrets,
+    secrets: &mut ElyBySecrets,
     progress: &dyn Fn(session::Phase),
 ) -> Result<(), String> {
     progress(session::Phase::Microsoft);
-    let renewed = client_id
-        .ok_or_else(|| NOT_CONFIGURED.to_string())
-        .and_then(|id| refresh_ms(ep, id, &secrets.refresh_token));
-    let ms = match renewed {
-        Ok(ms) => ms,
-        Err(e) => {
-            secrets.sign_in_required = e == SIGN_IN_AGAIN;
-            return Err(e);
-        }
-    };
-    // Microsoft can rotate its refresh credential even if a later service fails.
-    secrets.refresh_token = ms.refresh;
-    let mc = minecraft_login(ep, &ms.access, progress)?;
-    *secrets = Secrets {
-        owns: secrets.owns,
-        ..Secrets::new(secrets.refresh_token.clone(), mc)
-    };
+    let resp = ely_by_refresh(ep, &secrets.access_token, &secrets.client_token, Some(&secrets.selected_profile))?;
+    // Ely.By can rotate tokens even if a later service fails.
+    secrets.access_token = resp.access_token;
+    secrets.client_token = resp.client_token;
+    if let Some(profile) = resp.selected_profile {
+        secrets.selected_profile = profile;
+    }
+    secrets.available_profiles = resp.available_profiles;
+    secrets.user_properties = resp.user.map(|u| u.properties);
+    secrets.expires_at = now().saturating_add(24 * 3600); // 24 hours default
     Ok(())
 }
 
 fn check_ownership_and_profile(
     ep: &Endpoints,
-    token: &str,
+    access_token: &str,
     progress: &dyn Fn(session::Phase),
-) -> Result<(Option<Account>, &'static str), ServiceError> {
+) -> Result<(Option<Account>, &'static str), String> {
     progress(session::Phase::Ownership);
-    if !owns_game(ep, token)? {
+    let owns = ely_by_check_ownership(ep, access_token).map_err(|e| e.to_string())?;
+    if !owns {
         return Ok((None, "Could not check which games this account owns."));
     }
     progress(session::Phase::Profile);
-    match profile(ep, token) {
-        Ok(p) => Ok((p, "")),
-        Err(e) => Err(e),
+    // Get profile from session server
+    let profile_resp = ely_by_get_profile(ep, &access_token)
+        .map_err(|e| e.to_string())?;
+    // Parse the profile response to get the profile info
+    let profile_id = str_field(&profile_resp, "id").unwrap_or_default();
+    let profile_name = str_field(&profile_resp, "name").unwrap_or_default();
+    if profile_id.is_empty() || profile_name.is_empty() {
+        return Ok((None, ""));
     }
+    let profile = ElyByProfile {
+        id: profile_id,
+        name: profile_name,
+    };
+    let account = ely_by_profile_to_account(&profile, None);
+    Ok((Some(account), ""))
 }
 
 fn check_with(
     ep: &Endpoints,
-    client_id: Option<&str>,
     account: &Account,
-    mut secrets: Secrets,
+    mut secrets: ElyBySecrets,
     force: bool,
     progress: &dyn Fn(session::Phase),
 ) -> Check {
-    if secrets.sign_in_required {
+    if secrets.is_expired(0) {
         return Check::NoAnswer(SIGN_IN_AGAIN.into(), secrets);
     }
     let mut refreshed = false;
-    if force || secrets.minecraft_expires_at <= now() + RENEW_BEFORE {
-        if let Err(e) = renew_secrets(ep, client_id, &mut secrets, progress) {
+    if force || secrets.is_expired(RENEW_BEFORE) {
+        if let Err(e) = renew_secrets(ep, &mut secrets, progress) {
             return Check::NoAnswer(e, secrets);
         }
         refreshed = true;
     }
-    let mut result = check_ownership_and_profile(ep, &secrets.minecraft_token, progress);
-    if matches!(result, Err(ServiceError::Unauthorized)) && !refreshed {
-        if let Err(e) = renew_secrets(ep, client_id, &mut secrets, progress) {
+    let mut result = check_ownership_and_profile(ep, &secrets.access_token, progress);
+    let should_retry = match &result {
+        Err(e) if !refreshed && e.contains("Unauthorized") => true,
+        _ => false,
+    };
+    if should_retry {
+        if let Err(e) = renew_secrets(ep, &mut secrets, progress) {
             return Check::NoAnswer(e, secrets);
         }
-        result = check_ownership_and_profile(ep, &secrets.minecraft_token, progress);
+        result = check_ownership_and_profile(ep, &secrets.access_token, progress);
     }
     match result {
-        Err(ServiceError::Unauthorized) => Check::NoAnswer(
-            "Could not check which games this account owns.".into(),
-            secrets,
-        ),
-        Err(ServiceError::Other(e)) => Check::NoAnswer(e, secrets),
-        Ok((None, _)) => Check::DoesNot(Secrets {
+        Err(e) => Check::NoAnswer(e, secrets),
+        Ok((None, _)) => Check::DoesNot(ElyBySecrets {
             owns: false,
             ..secrets
         }),
         Ok((Some(p), _)) if p.uuid != account.uuid => Check::NoAnswer(
             OTHER_PROFILE.into(),
-            Secrets {
-                sign_in_required: true,
+            ElyBySecrets {
+                owns: false,
                 ..secrets
             },
         ),
         Ok((Some(p), _)) => Check::Owns(
             p,
-            Secrets {
+            ElyBySecrets {
                 owns: true,
                 ..secrets
             },
@@ -2148,7 +1748,7 @@ pub struct Accounts {
 }
 
 /// The secrets an account keeps in `store`, if it still has them there.
-fn secrets_in(store: &dyn SecretStore, uuid: &str) -> Option<Secrets> {
+fn secrets_in(store: &dyn SecretStore, uuid: &str) -> Option<ElyBySecrets> {
     store
         .get(uuid)
         .ok()
@@ -2239,7 +1839,7 @@ impl Accounts {
         &mut self,
         store: &dyn SecretStore,
         account: Account,
-        secrets: &Secrets,
+        secrets: &ElyBySecrets,
     ) -> Result<(), String> {
         let _operation = session::lock(store)?;
         self.keep_sign_in(store, account, secrets)
@@ -2249,7 +1849,7 @@ impl Accounts {
         &mut self,
         store: &dyn SecretStore,
         account: Account,
-        secrets: &Secrets,
+        secrets: &ElyBySecrets,
     ) -> Result<(), String> {
         store.set(
             &account.uuid,
@@ -2338,12 +1938,12 @@ impl NoOwner {
 pub struct Launch {
     /// The selected account and its renewed session; none when its sign-in couldn't be renewed
     /// now (`offline` says why).
-    pub session: Option<(Account, Secrets)>,
+    pub session: Option<(Account, ElyBySecrets)>,
     /// Why the selected account plays without its session this time.
     pub offline: Option<String>,
     /// An account the services said owns the game just now, the selected one first: who the
     /// launcher may download the game for.
-    pub owner: Option<(Account, Secrets)>,
+    pub owner: Option<(Account, ElyBySecrets)>,
     /// A renewed sign-in the keychain refused to keep: it plays now, and may have to sign in
     /// again next time.
     pub unsaved: Option<String>,
@@ -2383,7 +1983,6 @@ fn unsaved_notice(name: &str, error: &str) -> String {
 /// The caller saves `accounts` (renewed names and skins).
 pub fn launch(
     ep: &Endpoints,
-    client_id: Option<&str>,
     store: &dyn SecretStore,
     accounts: &mut Accounts,
 ) -> Result<Launch, NoOwner> {
@@ -2400,7 +1999,7 @@ pub fn launch(
         let plays = Some(&account.uuid) == selected.as_ref();
         let operation = session::lock(store);
         let read = match store.get(&account.uuid) {
-            Ok(text) => text.and_then(|s| serde_json::from_str::<Secrets>(&s).ok()),
+            Ok(text) => text.and_then(|s| serde_json::from_str::<ElyBySecrets>(&s).ok()),
             Err(why) => {
                 // Not "signed out": the keyring didn't say (#12179). With no owner, the refusal
                 // says this instead.
@@ -2427,7 +2026,7 @@ pub fn launch(
         };
         let before = serde_json::to_string(&secrets).ok();
         let checked = match &operation {
-            Ok(_) => check(ep, client_id, &account, secrets),
+            Ok(_) => check(ep, &account, secrets),
             Err(e) => Check::NoAnswer(e.clone(), secrets),
         };
         let (said, secrets) = match checked {
@@ -2472,14 +2071,13 @@ pub fn launch(
 /// asked, its last one. Never another account's ownership for a name of its own.
 pub fn launch_for_game(
     ep: &Endpoints,
-    client_id: Option<&str>,
     store: &dyn SecretStore,
     accounts: &mut Accounts,
 ) -> Result<Launch, NoOwner> {
     if accounts.selected().is_none() {
         accounts.selected = accounts.accounts.first().map(|a| a.uuid.clone());
     }
-    let pass = launch(ep, client_id, store, accounts)?;
+    let pass = launch(ep, store, accounts)?;
     // This pass's verdict first: a session means the services just said the
     // selected account owns it (its save may have failed — the pass already
     // carries that warning), and a DOES_NOT_OWN reason blocks even if the
@@ -2506,7 +2104,7 @@ pub fn launch_for_game(
 pub fn write_session_file(
     dir: &Path,
     account: &Account,
-    secrets: &Secrets,
+    secrets: &ElyBySecrets,
 ) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     // The folder too is this user's only (the files already are).
@@ -2541,9 +2139,9 @@ pub fn write_session_file(
     let body = json!({
         "name": account.name,
         "uuid": account.uuid,
-        "access_token": secrets.minecraft_token,
+        "access_token": secrets.access_token,
         "user_type": "msa",
-        "xuid": secrets.xuid,
+        "xuid": secrets.selected_profile.id.replace('-', ""),
     });
     std::io::Write::write_all(&mut file, body.to_string().as_bytes()).map_err(|e| e.to_string())?;
     Ok(path)
@@ -2563,7 +2161,7 @@ static UNREAD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 fn write_launch_session_file(
     dir: &Path,
     account: &Account,
-    secrets: &Secrets,
+    secrets: &ElyBySecrets,
 ) -> Result<PathBuf, String> {
     let path = write_session_file(dir, account, secrets)?;
     let mut unread = UNREAD.lock().unwrap_or_else(|e| e.into_inner());
@@ -2615,7 +2213,7 @@ fn accept_sign_in(
     store: &dyn SecretStore,
     expected: Option<&Account>,
     account: Account,
-    secrets: &Secrets,
+    secrets: &ElyBySecrets,
     cancelled: &dyn Fn() -> bool,
     progress: &dyn Fn(session::Phase),
 ) -> Result<(), String> {
@@ -2625,7 +2223,7 @@ fn accept_sign_in(
     if let Some(expected) = expected {
         if expected.uuid != account.uuid {
             return Err(format!(
-                "Signed in as {} instead of {}. Use the Microsoft account for {} and try again.",
+                "Signed in as {} instead of {}. Use the Ely.By account for {} and try again.",
                 account.name, expected.name, expected.name
             ));
         }
@@ -2646,29 +2244,30 @@ fn accept_sign_in(
 #[derive(Clone, Debug, PartialEq)]
 pub enum SignInState {
     Starting,
-    /// Waiting for the player at `verification_uri` with `user_code`.
-    Code(DeviceCode),
+    /// Authenticating with username/password.
+    Authenticating,
     Working(session::Phase),
     Done(Result<Account, String>),
 }
 
-/// A sign-in on its own thread, from the code to the saved account.
+/// A sign-in on its own thread, from username/password to the saved account.
 pub struct SignIn {
     state: std::sync::Arc<Mutex<SignInState>>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SignIn {
-    pub fn start() -> Self {
-        Self::start_expected(None)
+    /// Start a new sign-in with username and password.
+    pub fn start(username: String, password: String) -> Self {
+        Self::start_expected(None, username, password)
     }
 
     /// Restore this exact Minecraft identity without changing who currently plays.
-    pub fn start_for(account: Account) -> Self {
-        Self::start_expected(Some(account))
+    pub fn start_for(account: Account, username: String, password: String) -> Self {
+        Self::start_expected(Some(account), username, password)
     }
 
-    fn start_expected(expected: Option<Account>) -> Self {
+    fn start_expected(expected: Option<Account>, username: String, password: String) -> Self {
         use std::sync::atomic::Ordering;
         let state = std::sync::Arc::new(Mutex::new(SignInState::Starting));
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2677,14 +2276,10 @@ impl SignIn {
             let set = |s| *thread_state.lock().unwrap_or_else(|e| e.into_inner()) = s;
             let result = (|| {
                 let ep = Endpoints::live();
-                let client_id = client_id().ok_or(NOT_CONFIGURED)?;
-                let code = device_code(&ep, &client_id)?;
-                set(SignInState::Code(code.clone()));
-                let ms = wait_for_sign_in(&ep, &client_id, &code, &|| {
-                    thread_cancel.load(Ordering::Relaxed)
-                })?;
+                set(SignInState::Authenticating);
+                let resp = ely_by_authenticate(&ep, &username, &password)?;
                 let progress = |phase| set(SignInState::Working(phase));
-                let (account, secrets) = finish_sign_in_with_progress(&ep, ms, &progress)?;
+                let (account, secrets) = finish_sign_in_with_progress(&ep, resp, &progress)?;
                 progress(session::Phase::Queued);
                 let store = store();
                 let _operation = session::lock(store)?;
@@ -2732,7 +2327,6 @@ pub fn session_for_game(game_home: &Path) -> Result<GameSession, NoOwner> {
     let mut accounts = Accounts::load();
     let pass = launch_for_game(
         &Endpoints::live(),
-        client_id().as_deref(),
         store(),
         &mut accounts,
     )?;
@@ -2755,7 +2349,6 @@ pub fn session_for_game_as(game_home: &Path, who: &str) -> Result<GameSession, S
     let mut accounts = Accounts::load();
     let pass = launch_as(
         &Endpoints::live(),
-        client_id().as_deref(),
         store(),
         &mut accounts,
         who,
@@ -2778,7 +2371,6 @@ pub fn session_for_game_as(game_home: &Path, who: &str) -> Result<GameSession, S
 /// The owner gate as `who`, on `accounts`, which keeps its choice of player.
 fn launch_as(
     ep: &Endpoints,
-    client_id: Option<&str>,
     store: &dyn SecretStore,
     accounts: &mut Accounts,
     who: &str,
@@ -2786,7 +2378,7 @@ fn launch_as(
     let chosen = accounts.selected.clone();
     let pass = accounts
         .play_as(who)
-        .and_then(|()| launch_for_game(ep, client_id, store, accounts).map_err(|e| e.to_string()));
+        .and_then(|()| launch_for_game(ep, store, accounts).map_err(|e| e.to_string()));
     accounts.selected = chosen;
     pass
 }
@@ -2817,7 +2409,6 @@ fn split_sessions(
         let selected = std::mem::replace(&mut accounts.selected, playing.map(str::to_owned));
         let env = account_sessions(
             &Endpoints::live(),
-            client_id().as_deref(),
             store(),
             &game_home.join("sessions"),
             accounts,
@@ -2848,14 +2439,12 @@ const OTHERS_WAIT: Duration = Duration::from_secs(10);
 
 fn account_sessions(
     ep: &Endpoints,
-    client_id: Option<&str>,
     store: &dyn SecretStore,
     dir: &Path,
     accounts: &mut Accounts,
 ) -> Vec<(&'static str, String)> {
     account_sessions_until(
         ep,
-        client_id,
         store,
         dir,
         accounts,
@@ -2865,7 +2454,6 @@ fn account_sessions(
 
 fn account_sessions_until(
     ep: &Endpoints,
-    client_id: Option<&str>,
     store: &dyn SecretStore,
     dir: &Path,
     accounts: &mut Accounts,
@@ -2881,7 +2469,7 @@ fn account_sessions_until(
     for account in others {
         let skipped =
             |reason: &str| json!({ "name": account.name, "uuid": account.uuid, "skipped": reason });
-        // Under the account lock, as every renewal is: a refresh token Microsoft rotates here is
+        // Under the account lock, as every renewal is: a refresh token Ely.By rotates here is
         // not lost to another launcher renewing the same account at once. Still busy at the
         // deadline: no request, the token while it holds.
         let operation = session::lock_within(
@@ -2897,8 +2485,8 @@ fn account_sessions_until(
         let uuid = account.uuid.clone();
         // An account the services sent back to sign-in (a refused refresh, a token now for
         // another profile) is never handed over, whatever its token's time says.
-        let holds = |s: &Secrets, margin: u64| {
-            s.owns && !s.sign_in_required && s.minecraft_expires_at > now() + margin
+        let holds = |s: &ElyBySecrets, margin: u64| {
+            s.owns && !s.is_expired(margin)
         };
         let known = holds(&secrets, RENEW_BEFORE);
         let late = operation.is_err() || Instant::now() >= deadline;
@@ -2907,7 +2495,7 @@ fn account_sessions_until(
             true => (Some(account), secrets),
             // Out of time: its token while it holds, else Sign in again.
             false if late => (holds(&secrets, 60).then_some(account), secrets),
-            false => match check(ep, client_id, &account, secrets) {
+            false => match check(ep, &account, secrets) {
                 Check::Owns(renewed, secrets) => {
                     accounts.update(renewed.clone());
                     (Some(renewed), secrets)
@@ -2967,7 +2555,6 @@ pub fn java_player() -> Result<crate::java_launch::Player, String> {
     let mut accounts = Accounts::load();
     let player = java_player_with(
         &Endpoints::live(),
-        client_id().as_deref(),
         store(),
         &mut accounts,
     );
@@ -2979,11 +2566,10 @@ pub fn java_player() -> Result<crate::java_launch::Player, String> {
 
 fn java_player_with(
     ep: &Endpoints,
-    client_id: Option<&str>,
     store: &dyn SecretStore,
     accounts: &mut Accounts,
 ) -> Result<crate::java_launch::Player, String> {
-    let pass = launch(ep, client_id, store, accounts).map_err(|e| e.to_string())?;
+    let pass = launch(ep, store, accounts).map_err(|e| e.to_string())?;
     let kept = || {
         let order = accounts.selected().into_iter().chain(&accounts.accounts);
         order
@@ -2998,8 +2584,8 @@ fn java_player_with(
     Ok(crate::java_launch::Player {
         name: account.name,
         uuid: account.uuid,
-        token: secrets.minecraft_token,
-        xuid: secrets.xuid.unwrap_or_default(),
+        token: secrets.access_token,
+        xuid: secrets.selected_profile.id.replace('-', ""),
     })
 }
 
