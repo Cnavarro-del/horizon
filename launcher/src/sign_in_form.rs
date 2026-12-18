@@ -2,7 +2,8 @@
 //! to the auth server. The password is masked and never written anywhere but the keychain.
 
 use super::*;
-use crate::pad_nav;
+use crate::{pad_nav, glass_ui::{self as ui, white, Tone}};
+use horizon_launcher::ely_by;
 use gpui::KeyDownEvent;
 
 impl Launcher {
@@ -184,9 +185,20 @@ impl Launcher {
                         .child(send.into_any_element()),
                 );
         }
+        let oauth_configured = ely_by::oauth2::OAuthConfig::is_configured();
+        let oauth_button = button("sign-in-oauth", "Sign in with Ely.By (browser)", Kind::Primary, &t);
+        let oauth_button = if !busy && oauth_configured {
+            oauth_button.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.start_oauth_sign_in();
+                cx.notify();
+            }))
+        } else {
+            disabled(oauth_button)
+        };
+
         let ready = !self.sign_in_username.text().is_empty()
             && !self.sign_in_password.text().is_empty();
-        let sign_in = button("sign-in-submit", "Sign in", Kind::Primary, &t);
+        let sign_in = button("sign-in-submit", "Sign in with username/password", Kind::Secondary, &t);
         let sign_in = if ready && !busy {
             sign_in.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.submit_sign_in();
@@ -195,11 +207,34 @@ impl Launcher {
         } else {
             disabled(sign_in)
         };
-        div()
+
+        let mut form = div()
             .flex()
             .flex_col()
             .gap(px(8.))
-            .w_full()
+            .w_full();
+
+        // Primary: OAuth2 browser flow
+        if oauth_configured {
+            form = form.child(
+                div()
+                    .flex()
+                    .justify_center()
+                    .child(oauth_button.into_any_element()),
+            );
+            form = form.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().flex_1().h(px(1.)).bg(t.outline))
+                    .child(ui::text(12., FontWeight::NORMAL, 0.5).child(tr("or")))
+                    .child(div().flex_1().h(px(1.)).bg(t.outline)),
+            );
+        }
+
+        // Fallback: username/password form
+        form = form
             .child(self.sign_in_username_field(cx))
             .child(self.sign_in_password_field(cx))
             .child(
@@ -208,6 +243,8 @@ impl Launcher {
                     .justify_end()
                     .mt(px(2.))
                     .child(sign_in.into_any_element()),
-            )
+            );
+
+        form
     }
 }

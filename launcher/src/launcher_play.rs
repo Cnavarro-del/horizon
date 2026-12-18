@@ -1,5 +1,6 @@
 //! Installing and removing builds, preparing and starting the game, and the accounts' sign-in.
 use super::*;
+use horizon_launcher::ely_by;
 
 impl Launcher {
     /// After a native crash with no report (`backend::native_crash_exit`): when the game's output
@@ -966,6 +967,59 @@ impl Launcher {
         // Settings' Accounts section, where the sign-in form is.
         self.settings_pane
             .scroll_to_top_of_item(crate::glass_settings::ACCOUNTS_SECTION);
+    }
+
+    /// Start the OAuth2 browser-based sign-in flow (primary method).
+    /// Opens the browser to Ely.By Accounts, waits for callback, exchanges code for token.
+    pub(crate) fn start_oauth_sign_in(&mut self) {
+        self.cancel_sign_in();
+        self.sign_in_target = None;
+        // Check if OAuth2 is configured
+        let Some(config) = ely_by::oauth2::OAuthConfig::from_env() else {
+            // Fall back to username/password form
+            self.start_sign_in();
+            return;
+        };
+        // Run OAuth2 flow in background
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            match ely_by::oauth2::authenticate(&config) {
+                Ok((access_token, refresh_token)) => {
+                    // Get user info to find the Minecraft profile
+                    if let Ok(user) = ely_by::oauth2::get_user_info(&access_token) {
+                        // Use the access_token with Yggdrasil endpoints
+                        // The access_token from OAuth2 with minecraft_server_session scope
+                        // can be used directly as a Yggdrasil access token
+                        let ep = crate::account::Endpoints::live();
+                        let client_token = uuid::Uuid::new_v4().to_string().replace('-', "");
+                        let resp = ely_by::AuthenticateResponse {
+                            access_token,
+                            client_token: client_token.clone(),
+                            available_profiles: vec![],
+                            selected_profile: Some(ely_by::Profile {
+                                id: user.uuid.replace('-', ""),
+                                name: user.username.clone(),
+                            }),
+                            user: Some(ely_by::User {
+                                id: user.uuid.replace('-', ""),
+                                properties: vec![],
+                            }),
+                        };
+                        let _ = tx.send(crate::Msg::OAuthSignInComplete(
+                            resp,
+                            refresh_token,
+                        ));
+                    } else {
+                        let _ = tx.send(crate::Msg::OAuthSignInFailed(
+                            "Failed to get user info from Ely.By".into(),
+                        ));
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(crate::Msg::OAuthSignInFailed(e));
+                }
+            }
+        });
     }
 
     pub(crate) fn re_sign_in(&mut self, uuid: &str) {

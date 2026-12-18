@@ -117,6 +117,35 @@ impl Launcher {
                         Err(e) => self.sign_in_state = Some(SignInState::Done(Err(e))),
                     }
                 }
+                Msg::OAuthSignInComplete(resp, refresh_token) => {
+                    // OAuth2 sign-in completed: use the access_token with Yggdrasil endpoints
+                    // Use a RefCell to allow mutation from the Fn callback
+                    let state = std::cell::RefCell::new(None::<SignInState>);
+                    let progress = |phase| {
+                        *state.borrow_mut() = Some(SignInState::Working(phase));
+                    };
+                    if let Ok((account, _secrets)) = account::finish_sign_in_with_progress(
+                        &account::Endpoints::live(),
+                        resp,
+                        &progress,
+                    ) {
+                        // finish_sign_in_with_progress already handles accepting the sign-in
+                        progress(account::session::Phase::Saving);
+                        // Use the last progress state or Done
+                        let final_state = state.borrow_mut().take()
+                            .unwrap_or_else(|| SignInState::Done(Ok(account.clone())));
+                        self.sign_in_state = Some(final_state);
+                    } else {
+                        self.sign_in_state = Some(SignInState::Done(Err(
+                            "Failed to complete OAuth2 sign-in".into(),
+                        )));
+                    }
+                }
+                Msg::OAuthSignInFailed(e) => {
+                    self.sign_in_state = Some(SignInState::Done(Err(e)));
+                    // Fall back to username/password form
+                    self.start_sign_in();
+                }
                 Msg::Playing(playing) => self.playing = playing,
                 Msg::OfficialPlayers(players) => self.official_players = players,
                 Msg::JavaGame(id, home, cmd) => {

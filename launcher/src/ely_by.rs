@@ -526,6 +526,317 @@ pub fn logo(size: f32) -> Div {
         )
 }
 
+/// OAuth2 authentication via Ely.By Accounts (browser-based, more secure).
+/// This uses the Authorization Code flow with a local HTTP server for the callback.
+pub mod oauth2 {
+    use super::*;
+    use serde::{Deserialize, Serialize};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Duration;
+    use tiny_http::{Header, Method, Response, Server, StatusCode};
+
+    /// The Ely.By Accounts OAuth2 authorization endpoint.
+    pub const OAUTH_AUTH_URL: &str = "https://account.ely.by/oauth2/v1";
+    /// The Ely.By Accounts OAuth2 token endpoint.
+    pub const OAUTH_TOKEN_URL: &str = "https://account.ely.by/api/oauth2/v1/token";
+
+    /// Required scopes for Minecraft authentication.
+    pub const MINECRAFT_SCOPES: &str = "minecraft_server_session offline_access account_info";
+
+    /// OAuth2 client configuration from environment variables.
+    #[derive(Clone, Debug)]
+    pub struct OAuthConfig {
+        pub client_id: String,
+        pub client_secret: String,
+        pub redirect_uri: String,
+    }
+
+    impl OAuthConfig {
+        /// Load OAuth2 configuration from environment variables.
+        /// Expected vars: HORIZON_ELY_BY_OAUTH_CLIENT_ID, HORIZON_ELY_BY_OAUTH_CLIENT_SECRET,
+        /// HORIZON_ELY_BY_OAUTH_REDIRECT_URI
+        pub fn from_env() -> Option<Self> {
+            let client_id = std::env::var("HORIZON_ELY_BY_OAUTH_CLIENT_ID").ok()?;
+            let client_secret = std::env::var("HORIZON_ELY_BY_OAUTH_CLIENT_SECRET").ok()?;
+            let redirect_uri = std::env::var("HORIZON_ELY_BY_OAUTH_REDIRECT_URI").ok()?;
+            Some(Self {
+                client_id,
+                client_secret,
+                redirect_uri,
+            })
+        }
+
+        /// Check if OAuth2 is configured.
+        pub fn is_configured() -> bool {
+            Self::from_env().is_some()
+        }
+    }
+
+    /// OAuth2 authorization response from the token endpoint.
+    #[derive(Deserialize, Debug)]
+    pub struct TokenResponse {
+        pub access_token: String,
+        pub token_type: String,
+        pub expires_in: u64,
+        pub refresh_token: Option<String>,
+        pub scope: Option<String>,
+    }
+
+    /// OAuth2 error response.
+    #[derive(Deserialize, Debug)]
+    pub struct OAuthError {
+        pub error: String,
+        pub error_description: Option<String>,
+    }
+
+    /// User info from Ely.By Accounts API.
+    #[derive(Deserialize, Debug)]
+    pub struct UserInfo {
+        pub id: i64,
+        pub uuid: String,
+        pub username: String,
+        pub registered_at: i64,
+        pub profile_link: String,
+        pub preferred_language: String,
+        pub email: Option<String>,
+    }
+
+    /// Start the OAuth2 Authorization Code flow.
+    /// Opens the browser, waits for the callback, exchanges the code for tokens.
+    pub fn authenticate(config: &OAuthConfig) -> Result<(String, Option<String>), String> {
+        // Generate a random state for CSRF protection
+        let state: String = (0..32)
+            .map(|_| {
+                let idx = rand::random::<u8>() % 36;
+                if idx < 10 {
+                    (b'0' + idx) as char
+                } else {
+                    (b'a' + idx - 10) as char
+                }
+            })
+            .collect();
+
+        // Start the local HTTP server on a random port
+        let server = Server::http("127.0.0.1:0").map_err(|e| e.to_string())?;
+        // Get the actual port the server bound to
+        let server_addr = server.server_addr();
+        let port = server_addr.to_ip().map(|a| a.port()).unwrap_or(0);
+        let callback_url = format!("http://127.0.0.1:{}/callback", port);
+
+        // Build the authorization URL
+        let auth_url = format!(
+            "{}?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}",
+            OAUTH_AUTH_URL,
+            urlencoding::encode(&config.client_id),
+            urlencoding::encode(&callback_url),
+            urlencoding::encode(MINECRAFT_SCOPES),
+            urlencoding::encode(&state)
+        );
+
+        // Shared state for the callback
+        let auth_code = Arc::new(Mutex::new(None::<String>));
+        let auth_error = Arc::new(Mutex::new(None::<String>));
+        let received_state = Arc::new(Mutex::new(None::<String>));
+
+        // Clones for the server thread
+        let code_for_server = auth_code.clone();
+        let error_for_server = auth_error.clone();
+        let state_for_server = received_state.clone();
+        let expected_state = state.clone();
+
+        // Start the local HTTP server in a background thread
+        let server_thread = thread::spawn(move || {
+            for request in server.incoming_requests() {
+                if request.method() == &Method::Get
+                    && request.url().starts_with("/callback")
+                {
+                    let url = request.url();
+                    let params = parse_query_params(url);
+
+                    // Check for error
+                    if let Some(err) = params.get("error") {
+                        let desc = params.get("error_description").cloned().unwrap_or_default();
+                        *error_for_server.lock().unwrap() = Some(format!("{}: {}", err, desc));
+                    }
+                    // Check state matches
+                    else if let Some(received) = params.get("state") {
+                        *state_for_server.lock().unwrap() = Some(received.clone());
+                        if received != &expected_state {
+                            *error_for_server.lock().unwrap() = Some("Invalid state parameter".into());
+                        } else if let Some(code) = params.get("code") {
+                            *code_for_server.lock().unwrap() = Some(code.clone());
+                        }
+                    }
+
+                    // Respond to the browser
+                    let response = if error_for_server.lock().unwrap().is_some() {
+                        Response::from_string("Authentication failed. You can close this window.")
+                            .with_status_code(StatusCode(400))
+                    } else if code_for_server.lock().unwrap().is_some() {
+                        Response::from_string("Authentication successful! You can close this window.")
+                            .with_status_code(StatusCode(200))
+                    } else {
+                        Response::from_string("Invalid callback. You can close this window.")
+                            .with_status_code(StatusCode(400))
+                    };
+                    let _ = request.respond(response);
+                    break; // Stop after first callback
+                }
+            }
+        });
+
+        // Open the browser
+        if let Err(e) = open::that(&auth_url) {
+            return Err(format!("Failed to open browser: {}", e));
+        }
+
+        // Wait for the callback (with timeout) - use the original Arcs in main thread
+        let start = std::time::Instant::now();
+        let timeout = Duration::from_secs(300); // 5 minutes
+        loop {
+            if start.elapsed() > timeout {
+                return Err("Authentication timed out".into());
+            }
+            if auth_error.lock().unwrap().is_some() {
+                let err = auth_error.lock().unwrap().take().unwrap();
+                let _ = server_thread.join();
+                return Err(err);
+            }
+            if let Some(code) = auth_code.lock().unwrap().take() {
+                let _ = server_thread.join();
+                // Exchange code for tokens
+                return exchange_code_for_token(config, &code, &callback_url);
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Parse query parameters from a URL.
+    fn parse_query_params(url: &str) -> HashMap<String, String> {
+        let mut params = HashMap::new();
+        if let Some(q_idx) = url.find('?') {
+            let query = &url[q_idx + 1..];
+            for pair in query.split('&') {
+                if let Some(eq_idx) = pair.find('=') {
+                    let key = urlencoding::decode(&pair[..eq_idx]).unwrap_or_default().to_string();
+                    let value = urlencoding::decode(&pair[eq_idx + 1..]).unwrap_or_default().to_string();
+                    params.insert(key, value);
+                }
+            }
+        }
+        params
+    }
+
+    /// Exchange authorization code for access token.
+    fn exchange_code_for_token(
+        config: &OAuthConfig,
+        code: &str,
+        redirect_uri: &str,
+    ) -> Result<(String, Option<String>), String> {
+        let body = serde_json::json!({
+            "client_id": config.client_id,
+            "client_secret": config.client_secret,
+            "redirect_uri": redirect_uri,
+            "grant_type": "authorization_code",
+            "code": code,
+        });
+
+        let response = ureq::post(OAUTH_TOKEN_URL)
+            .set("Content-Type", "application/json")
+            .set("Accept", "application/json")
+            .send_json(body)
+            .map_err(|e| match e {
+                ureq::Error::Status(status, resp) => {
+                    let text = resp.into_string().unwrap_or_default();
+                    format!("HTTP {}: {}", status, text)
+                }
+                ureq::Error::Transport(e) => e.to_string(),
+            })?;
+
+        let status = response.status();
+        let text = response.into_string().map_err(|e| e.to_string())?;
+
+        if status == 200 {
+            let token_resp: TokenResponse = serde_json::from_str(&text)
+                .map_err(|e| format!("Invalid token response: {}", e))?;
+            Ok((token_resp.access_token, token_resp.refresh_token))
+        } else {
+            let err: OAuthError = serde_json::from_str(&text).unwrap_or(OAuthError {
+                error: "unknown".into(),
+                error_description: Some(text),
+            });
+            Err(format!("{}: {}", err.error, err.error_description.unwrap_or_default()))
+        }
+    }
+
+    /// Refresh an access token using a refresh token.
+    pub fn refresh_token(config: &OAuthConfig, refresh_token: &str) -> Result<(String, Option<String>), String> {
+        let body = serde_json::json!({
+            "client_id": config.client_id,
+            "client_secret": config.client_secret,
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+        });
+
+        let response = ureq::post(OAUTH_TOKEN_URL)
+            .set("Content-Type", "application/json")
+            .set("Accept", "application/json")
+            .send_json(body)
+            .map_err(|e| match e {
+                ureq::Error::Status(status, resp) => {
+                    let text = resp.into_string().unwrap_or_default();
+                    format!("HTTP {}: {}", status, text)
+                }
+                ureq::Error::Transport(e) => e.to_string(),
+            })?;
+
+        let status = response.status();
+        let text = response.into_string().map_err(|e| e.to_string())?;
+
+        if status == 200 {
+            let token_resp: TokenResponse = serde_json::from_str(&text)
+                .map_err(|e| format!("Invalid token response: {}", e))?;
+            Ok((token_resp.access_token, token_resp.refresh_token))
+        } else {
+            let err: OAuthError = serde_json::from_str(&text).unwrap_or(OAuthError {
+                error: "unknown".into(),
+                error_description: Some(text),
+            });
+            Err(format!("{}: {}", err.error, err.error_description.unwrap_or_default()))
+        }
+    }
+
+    /// Get user info using the access token.
+    pub fn get_user_info(access_token: &str) -> Result<UserInfo, String> {
+        let response = ureq::get("https://account.ely.by/api/account/v1/info")
+            .set("Authorization", &format!("Bearer {}", access_token))
+            .set("Accept", "application/json")
+            .call()
+            .map_err(|e| match e {
+                ureq::Error::Status(status, resp) => {
+                    let text = resp.into_string().unwrap_or_default();
+                    format!("HTTP {}: {}", status, text)
+                }
+                ureq::Error::Transport(e) => e.to_string(),
+            })?;
+
+        let status = response.status();
+        let text = response.into_string().map_err(|e| e.to_string())?;
+
+        if status == 200 {
+            let user: UserInfo = serde_json::from_str(&text)
+                .map_err(|e| format!("Invalid user info response: {}", e))?;
+            Ok(user)
+        } else if status == 401 || status == 403 {
+            Err("Token expired or invalid".into())
+        } else {
+            Err(format!("HTTP {}: {}", status, text))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

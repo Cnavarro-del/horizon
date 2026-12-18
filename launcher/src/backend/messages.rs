@@ -1,4 +1,5 @@
 use super::*;
+use crate::ely_by;
 
 pub enum Msg {
     Playing(Option<u64>),
@@ -76,4 +77,8 @@ pub enum Msg {
         PathBuf,
         Result<(Command, crate::launch::Vars), String>,
     ),
+    /// OAuth2 sign-in completed with access token and optional refresh token.
+    OAuthSignInComplete(ely_by::AuthenticateResponse, Option<String>),
+    /// OAuth2 sign-in failed with error message.
+    OAuthSignInFailed(String),
 }
