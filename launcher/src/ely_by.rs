@@ -27,8 +27,15 @@ pub fn session_server_url() -> Option<String> {
 }
 
 /// Default Ely.By endpoints (can be overridden by env vars).
-pub const DEFAULT_AUTH_URL: &str = "https://auth.ely.by";
-pub const DEFAULT_SESSION_URL: &str = "https://session.ely.by";
+///
+/// Ely.By serves both the Yggdrasil auth routes and the authlib session routes from the
+/// same host: `authserver.ely.by`. The session routes live under `/session/...` on that
+/// host too, so both defaults point at it.
+pub const DEFAULT_AUTH_URL: &str = "https://authserver.ely.by";
+pub const DEFAULT_SESSION_URL: &str = "https://authserver.ely.by";
+
+/// Ely.By's skin/cape service, used when the account's textures aren't in the auth response.
+pub const DEFAULT_SKINS_URL: &str = "https://skinsystem.ely.by";
 
 /// Resolved endpoints for the current configuration.
 #[derive(Clone, Debug)]
@@ -60,6 +67,7 @@ fn request(method: &str, url: &str) -> ureq::Request {
 }
 
 /// Send a request with JSON body, return status and parsed JSON.
+/// Unlike ureq::Request::send_json, this captures the response body even on non-2xx.
 fn send_json(
     request: ureq::Request,
     body: Value,
@@ -68,13 +76,15 @@ fn send_json(
     let response = request
         .set("Content-Type", "application/json")
         .set("Accept", "application/json")
-        .send_json(body)
-        .map_err(|e| match e {
-            ureq::Error::Status(_, r) => format!("HTTP error: {}", r.status()),
-            ureq::Error::Transport(e) => transport_failure(service, &e),
-        })?;
-    let status = response.status();
-    let text = response.into_string().unwrap_or_default();
+        .send_json(body);
+    let (status, text) = match response {
+        Ok(resp) => (resp.status(), resp.into_string().unwrap_or_default()),
+        Err(ureq::Error::Status(status, resp)) => (
+            status,
+            resp.into_string().unwrap_or_default(),
+        ),
+        Err(ureq::Error::Transport(e)) => return Err(transport_failure(service, &e)),
+    };
     Ok((status, serde_json::from_str(&text).unwrap_or(Value::Null)))
 }
 
@@ -258,7 +268,7 @@ pub fn authenticate(
         "requestUser": true,
     });
 
-    let (status, v) = send_json(request("POST", &format!("{}/authenticate", ep.auth)), body, "Ely.By auth")?;
+    let (status, v) = send_json(request("POST", &format!("{}/auth/authenticate", ep.auth)), body, "Ely.By auth")?;
 
     if status == 200 {
         let resp: AuthenticateResponse = serde_json::from_value(v)
@@ -292,7 +302,7 @@ pub fn refresh(
         "requestUser": true,
     });
 
-    let (status, v) = send_json(request("POST", &format!("{}/refresh", ep.auth)), body, "Ely.By auth")?;
+    let (status, v) = send_json(request("POST", &format!("{}/auth/refresh", ep.auth)), body, "Ely.By auth")?;
 
     if status == 200 {
         let resp: AuthenticateResponse = serde_json::from_value(v)
@@ -314,7 +324,7 @@ pub fn validate(ep: &ElyByEndpoints, access_token: &str, client_token: &str) -> 
         "clientToken": client_token,
     });
 
-    let (status, _) = send_json(request("POST", &format!("{}/validate", ep.auth)), body, "Ely.By auth")?;
+    let (status, _) = send_json(request("POST", &format!("{}/auth/validate", ep.auth)), body, "Ely.By auth")?;
     Ok(status == 204)
 }
 
@@ -325,7 +335,7 @@ pub fn signout(ep: &ElyByEndpoints, username: &str, password: &str) -> Result<()
         "password": password,
     });
 
-    let (status, v) = send_json(request("POST", &format!("{}/signout", ep.auth)), body, "Ely.By auth")?;
+    let (status, v) = send_json(request("POST", &format!("{}/auth/signout", ep.auth)), body, "Ely.By auth")?;
 
     if status == 204 {
         Ok(())
@@ -336,10 +346,12 @@ pub fn signout(ep: &ElyByEndpoints, username: &str, password: &str) -> Result<()
     }
 }
 
-/// Get profile textures (skins, capes) from the session server.
-pub fn get_profile(ep: &ElyByEndpoints, profile_id: &str) -> Result<Value, ElyByError> {
-    let url = format!("{}/session/minecraft/profile/{}", ep.session, profile_id);
-    let (status, v) = send_json(request("GET", &url), json!(null), "Ely.By session")?;
+/// Get profile textures (skins, capes) from the Ely.By skin service.
+/// Returns the Mojang-compatible profile response with textures property.
+pub fn get_profile(ep: &ElyByEndpoints, profile_name: &str) -> Result<Value, ElyByError> {
+    // Ely.By's skin service uses the username, not UUID
+    let url = format!("{}/profile/{}", DEFAULT_SKINS_URL, profile_name);
+    let (status, v) = send_json(request("GET", &url), json!(null), "Ely.By skins")?;
 
     if status == 200 {
         Ok(v)
@@ -363,7 +375,7 @@ pub fn join_server(
         "serverId": server_id,
     });
 
-    let (status, v) = send_json(request("POST", &format!("{}/session/minecraft/join", ep.session)), body, "Ely.By session")?;
+    let (status, v) = send_json(request("POST", &format!("{}/session/join", ep.session)), body, "Ely.By session")?;
 
     if status == 200 || status == 204 {
         Ok(())
@@ -377,12 +389,13 @@ pub fn join_server(
 }
 
 /// Check if the account owns Minecraft (Ely.By may have its own entitlements endpoint).
-/// For now, we assume Ely.By accounts have access if they have a profile.
-pub fn check_ownership(ep: &ElyByEndpoints, access_token: &str) -> Result<bool, ElyByError> {
+/// For now, we assume Ely.By accounts have access if they have a valid profile.
+/// The client_token is required for validate but Ely.By's validate doesn't strictly need it.
+pub fn check_ownership(ep: &ElyByEndpoints, access_token: &str, client_token: &str) -> Result<bool, ElyByError> {
     // Ely.By doesn't have a standard entitlements endpoint like Mojang.
     // We consider an account as owning the game if it has a valid profile.
     // This can be customized based on the specific Ely.By instance.
-    validate(ep, access_token, &uuid::Uuid::new_v4().to_string().replace('-', ""))
+    validate(ep, access_token, client_token)
         .map(|_| true)
         .or(Err(ElyByError::TokenExpired))
 }

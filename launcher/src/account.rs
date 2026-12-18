@@ -432,17 +432,18 @@ pub fn ely_by_validate(
 pub fn ely_by_check_ownership(
     ep: &Endpoints,
     access_token: &str,
+    client_token: &str,
 ) -> Result<bool, String> {
-    crate::ely_by::check_ownership(ep, access_token)
+    crate::ely_by::check_ownership(ep, access_token, client_token)
         .map_err(|e| e.to_string())
 }
 
-/// Get profile textures (skins, capes) from the Ely.By session server.
+/// Get profile textures (skins, capes) from the Ely.By skin service.
 pub fn ely_by_get_profile(
     ep: &Endpoints,
-    profile_id: &str,
+    profile_name: &str,
 ) -> Result<Value, String> {
-    crate::ely_by::get_profile(ep, profile_id)
+    crate::ely_by::get_profile(ep, profile_name)
         .map_err(|e| e.to_string())
 }
 
@@ -496,13 +497,14 @@ pub fn finish_sign_in_with_progress(
     progress: &dyn Fn(session::Phase),
 ) -> Result<(Account, ElyBySecrets), String> {
     progress(session::Phase::Ownership);
-    let owns = ely_by_check_ownership(ep, &resp.access_token).map_err(|e| e.to_string())?;
+    let owns = ely_by_check_ownership(ep, &resp.access_token, &resp.client_token).map_err(|e| e.to_string())?;
     if !owns {
         return Err(DOES_NOT_OWN.into());
     }
     progress(session::Phase::Profile);
-    // Get profile from session server
-    let profile_resp = ely_by_get_profile(ep, &resp.access_token)
+    // Get profile from Ely.By skin service using username
+    let selected_profile = resp.selected_profile.as_ref().ok_or("No selected profile")?;
+    let profile_resp = ely_by_get_profile(ep, &selected_profile.name)
         .map_err(|e| e.to_string())?;
     let profile_id = str_field(&profile_resp, "id").unwrap_or_default();
     let profile_name = str_field(&profile_resp, "name").unwrap_or_default();
@@ -556,26 +558,28 @@ fn renew_secrets(
 fn check_ownership_and_profile(
     ep: &Endpoints,
     access_token: &str,
+    client_token: &str,
+    profile_name: &str,
     progress: &dyn Fn(session::Phase),
 ) -> Result<(Option<Account>, &'static str), String> {
     progress(session::Phase::Ownership);
-    let owns = ely_by_check_ownership(ep, access_token).map_err(|e| e.to_string())?;
+    let owns = ely_by_check_ownership(ep, access_token, client_token).map_err(|e| e.to_string())?;
     if !owns {
         return Ok((None, "Could not check which games this account owns."));
     }
     progress(session::Phase::Profile);
-    // Get profile from session server
-    let profile_resp = ely_by_get_profile(ep, &access_token)
+    // Get profile from Ely.By skin service using username
+    let profile_resp = ely_by_get_profile(ep, profile_name)
         .map_err(|e| e.to_string())?;
     // Parse the profile response to get the profile info
     let profile_id = str_field(&profile_resp, "id").unwrap_or_default();
-    let profile_name = str_field(&profile_resp, "name").unwrap_or_default();
-    if profile_id.is_empty() || profile_name.is_empty() {
+    let profile_name_parsed = str_field(&profile_resp, "name").unwrap_or_default();
+    if profile_id.is_empty() || profile_name_parsed.is_empty() {
         return Ok((None, ""));
     }
     let profile = ElyByProfile {
         id: profile_id,
-        name: profile_name,
+        name: profile_name_parsed,
     };
     let account = ely_by_profile_to_account(&profile, None);
     Ok((Some(account), ""))
@@ -598,7 +602,7 @@ fn check_with(
         }
         refreshed = true;
     }
-    let mut result = check_ownership_and_profile(ep, &secrets.access_token, progress);
+    let mut result = check_ownership_and_profile(ep, &secrets.access_token, &secrets.client_token, &secrets.selected_profile.name, progress);
     let should_retry = match &result {
         Err(e) if !refreshed && e.contains("Unauthorized") => true,
         _ => false,
@@ -607,7 +611,7 @@ fn check_with(
         if let Err(e) = renew_secrets(ep, &mut secrets, progress) {
             return Check::NoAnswer(e, secrets);
         }
-        result = check_ownership_and_profile(ep, &secrets.access_token, progress);
+        result = check_ownership_and_profile(ep, &secrets.access_token, &secrets.client_token, &secrets.selected_profile.name, progress);
     }
     match result {
         Err(e) => Check::NoAnswer(e, secrets),
