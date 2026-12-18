@@ -824,6 +824,120 @@ impl Launcher {
         (rows, n)
     }
 
+    /// The Ely.By accounts signed in here: each one's head, name and state, Play as,
+    /// Refresh and Sign out.
+    pub(crate) fn ely_by_rows(&mut self, cx: &mut Context<Self>) -> (Div, usize) {
+        let t = self.theme;
+        let mut rows = div().flex().flex_col();
+        let mut n = 0;
+        let selected = self.accounts.selected.clone();
+        for (i, a) in self.accounts.accounts.clone().into_iter().enumerate() {
+            let plays = selected.as_ref() == Some(&a.uuid);
+            let uuid = a.uuid.clone();
+            let mut actions = div().flex().gap(px(4.));
+            if !plays {
+                let uuid = uuid.clone();
+                actions = actions.child(
+                    button(format!("select-{i}"), "Play as", Kind::Secondary, &t).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.play_as(&uuid);
+                            cx.notify();
+                        }),
+                    ),
+                );
+            }
+            let sign_in_progress = self
+                .sign_in_target
+                .as_ref()
+                .filter(|a| a.uuid == uuid)
+                .and_then(|_| match self.sign_in_state.as_ref() {
+                    Some(SignInState::Starting) => Some("Starting authentication…"),
+                    Some(SignInState::Authenticating) => Some("Authenticating with Ely.By…"),
+                    Some(SignInState::Working(phase)) => Some(phase.label()),
+                    _ => None,
+                });
+            let progress = sign_in_progress
+                .or_else(|| self.auth_progress.get(&uuid).map(|phase| phase.label()));
+            let busy = self.auth_busy.contains_key(&uuid) || sign_in_progress.is_some();
+            let status = self.auth_status.get(&uuid);
+            let needs_sign_in =
+                status.is_some_and(|s| s.state == account::session::State::SignInRequired);
+            let refresh_id = uuid.clone();
+            let refresh = button(
+                format!("refresh-{i}"),
+                if busy {
+                    "Checking…"
+                } else if needs_sign_in {
+                    "Sign in again"
+                } else {
+                    "Refresh"
+                },
+                Kind::Ghost,
+                &t,
+            );
+            actions = actions.child(if busy {
+                disabled(refresh)
+            } else {
+                refresh.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if needs_sign_in {
+                        this.re_sign_in(&refresh_id);
+                    } else {
+                        this.refresh_account(refresh_id.clone());
+                    }
+                    cx.notify();
+                }))
+            });
+            let sign_out = button(format!("sign-out-{i}"), "Sign out", Kind::Ghost, &t);
+            actions = actions.child(if busy {
+                disabled(sign_out)
+            } else {
+                sign_out.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let Some(generation) = this.begin_auth_job(&uuid) else {
+                        return;
+                    };
+                    let (tx, uuid) = (this.tx.clone(), uuid.clone());
+                    std::thread::spawn(move || {
+                        let mut accounts = Accounts::load();
+                        let _ = tx.send(Msg::AccountProgress(
+                            uuid.clone(),
+                            generation,
+                            account::session::Phase::SigningOut,
+                        ));
+                        let result = accounts
+                            .remove(account::store(), &uuid)
+                            .and_then(|()| accounts.save())
+                            .map(|()| accounts.has_owner(account::store()));
+                        let _ = tx.send(Msg::AccountRemoved(uuid, generation, result));
+                    });
+                    cx.notify();
+                }))
+            });
+            n += 1;
+            rows = rows.child(account_row(
+                Some(self.profile_heads.draw(Some(&a.uuid), 32., self.scale, &t)),
+                a.name.clone(),
+                Some(
+                    div()
+                        .child(tr(if plays {
+                            "Ely.By account · plays"
+                        } else {
+                            "Ely.By account"
+                        }))
+                        .child(account_status_line(status, progress, &t))
+                        .when(!busy, |row| {
+                            row.when_some(status.filter(|s| s.message != s.label()), |row, s| {
+                                row.child(div().child(tr(&s.message).to_string()))
+                            })
+                        })
+                        .into_any_element(),
+                ),
+                actions,
+                &t,
+            ));
+        }
+        (rows, n)
+    }
+
     /// Adding an Ely.By account, or signing one in again: what the row is called, what is
     /// happening (authenticating, a problem), and its buttons.
     pub(crate) fn sign_in_parts(

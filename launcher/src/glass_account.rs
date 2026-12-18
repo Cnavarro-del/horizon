@@ -1,10 +1,11 @@
 //! Settings' Account card in the glass look, as the mockup's: who plays now (a big head, the
-//! name, how), and the Microsoft card beside it with its white Sign in with Microsoft button.
+//! name, how), and the Ely.By card beside it with its white Sign in with Ely.By button.
 //!
-//! Not in the mockup, kept in its patterns: the Microsoft accounts already signed in (in the
-//! Microsoft card, with Play as, Refresh and Sign out), the sign-in's code, progress and problems.
+//! Not in the mockup, kept in its patterns: the Ely.By accounts already signed in (in the
+//! Ely.By card, with Play as, Refresh and Sign out), the sign-in's progress and problems.
 
 use super::*;
+use horizon_launcher::ely_by;
 use crate::glass_ui::{self as ui, white, Tone};
 use horizon_theme::glass::{ink, radius};
 
@@ -100,7 +101,7 @@ impl Launcher {
         let t = self.theme;
         let has_accounts = !self.accounts.accounts.is_empty();
         let (rows, _) = if has_accounts {
-            ui::flat_rows(|| self.microsoft_rows(cx))
+            ui::flat_rows(|| self.ely_by_rows(cx))
         } else {
             (div(), 0)
         };
@@ -110,7 +111,7 @@ impl Launcher {
             || matches!(self.sign_in_state, Some(SignInState::Done(_)));
         let first = !has_accounts && self.sign_in_target.is_none();
         let heading = if first {
-            tr("Play online with your Microsoft account").to_string()
+            tr("Play online with your Ely.By account").to_string()
         } else {
             title
         };
@@ -148,8 +149,8 @@ impl Launcher {
                         .text_size(px(15.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(gpui::rgb(0x100a1f))
-                        .child(microsoft::logo(18.))
-                        .child(tr("Sign in with Microsoft")),
+                .child(ely_by::logo(18.))
+                .child(tr("Sign in with Ely.By")),
                     &t,
                 )
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -172,7 +173,7 @@ impl Launcher {
             .when(has_accounts, |d| {
                 d.child(rows.mx(px(-16.)).mt(px(-16.)).mb(px(16.)))
             })
-            .child(microsoft::logo(36.))
+            .child(ely_by::logo(36.))
             .child(
                 div()
                     .mt(px(20.))
@@ -196,7 +197,7 @@ impl Launcher {
                         .mt(px(12.))
                         .line_height(px(18.))
                         .child(tr(
-                            "Microsoft's own page opens in your browser. Horizon never sees your \
+                            "Ely.By's own page opens in your browser. Horizon never sees your \
                              password.",
                         )),
                 )

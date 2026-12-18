@@ -1,6 +1,7 @@
 //! Ely.By authentication (Yggdrasil-compatible): username/password auth, token refresh,
 //! profile fetching, and ownership check. Compatible with Ely.By and other Yggdrasil auth servers.
 
+use gpui::{div, px, rgb, Div, FontWeight, Styled, ParentElement, IntoElement};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::error::Error;
@@ -262,6 +263,7 @@ pub fn authenticate(
 ) -> Result<AuthenticateResponse, ElyByError> {
     let client_token = uuid::Uuid::new_v4().to_string().replace('-', "");
     let body = json!({
+        "agent": {"name": "Minecraft", "version": 1},
         "username": username,
         "password": password,
         "clientToken": client_token,
@@ -472,6 +474,27 @@ pub fn profile_to_account(profile: &Profile, user_props: Option<&[UserProperty]>
         skin,
         cape,
     }
+}
+
+/// Ely.By logo at the given size (pixels square).
+pub fn logo(size: f32) -> Div {
+    div()
+        .relative()
+        .flex_none()
+        .size(px(size))
+        .bg(gpui::rgb(0x2e7d32))
+        .rounded(px(size * 0.2))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size_full()
+                .text_color(gpui::white())
+                .text_size(px(size * 0.5))
+                .font_weight(FontWeight::BOLD)
+                .child("E"),
+        )
 }
 
 #[cfg(test)]
