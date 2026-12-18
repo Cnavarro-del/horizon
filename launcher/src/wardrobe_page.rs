@@ -1,6 +1,6 @@
 //! The Wardrobe page (top bar, between Servers and Versions), in the glass look, shown when the
 //! cosmetics service has a founder set to show (`horizon_launcher::shop`, `watch_shop`), or with
-//! `HORIZON_COSMETICS=1`: the signed-in Microsoft account's skin wearing its items in 3D
+//! `HORIZON_COSMETICS=1`: the signed-in Ely.By account's skin wearing its items in 3D
 //! (`viewer`: drag to turn, scroll to zoom, a hovered card tries its item on), a
 //! row per slot, what the account owns for the chosen slot, the purchase history, one plain button
 //! to the Shop tab ("Get more cosmetics"; `shop.rs`: browsing, prices, the
@@ -61,7 +61,7 @@ enum Status {
 }
 
 pub(super) struct Wardrobe {
-    /// The Microsoft account it is for.
+    /// The Ely.By account it is for.
     uuid: String,
     saved: Saved,
     items: HashMap<String, Arc<Item>>,
@@ -408,7 +408,7 @@ fn day(secs: i64) -> String {
 }
 
 impl Launcher {
-    /// On every visit to the page: the selected Microsoft account's kept outfit at once, then the
+    /// On every visit to the page: the selected Ely.By account's kept outfit at once, then the
     /// service's answer, sending what waits.
     pub(super) fn open_wardrobe(&mut self, cx: &mut Context<Self>) {
         let Some(account) = self.wardrobe_account() else {
@@ -1355,12 +1355,12 @@ impl Launcher {
         ))
     }
 
-    /// No Microsoft account selected: the way to sign in (the Wardrobe's and the Shop's).
+    /// No Ely.By account selected: the way to sign in (the Wardrobe's and the Shop's).
     fn wardrobe_sign_in(&self, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let sign_in = button(
             "wardrobe-sign-in",
-            "Sign in with Microsoft",
+            "Sign in with Ely.By",
             Kind::Primary,
             &t,
         )

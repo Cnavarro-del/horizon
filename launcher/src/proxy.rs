@@ -4,7 +4,7 @@
 //! and `NO_PROXY` variables apply, so a launcher started from a shell that has them needs nothing.
 //!
 //! What goes through it: Horizon's releases and the launcher's own update, Minecraft's files and
-//! Java from Mojang, Modrinth, CurseForge, Horizon's mod registry, pictures, Microsoft sign-in,
+//! Java from Mojang, Modrinth, CurseForge, Horizon's mod registry, pictures, Ely.By sign-in,
 //! Tailscale's API, the jars a modpack import downloads, and the crates and horizon-mixins a
 //! native build's Cargo downloads ([`for_programs`]). A local address never does, and the
 //! Servers page's calls to a game server's API (`servers.rs`) build their agent without it: they

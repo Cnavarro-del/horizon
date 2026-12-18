@@ -863,7 +863,7 @@ pub(crate) fn slot_row(
         .children(right)
 }
 
-/// Microsoft account actions go below the profile in the fixed-width glass card.
+/// Ely.By account actions go below the profile in the fixed-width glass card.
 pub(crate) fn account_row(
     slot: Option<Div>,
     name: impl IntoElement,

@@ -1380,7 +1380,7 @@ fn credential_manager_says(code: u32) -> Option<&'static str> {
 
 /// A running executable removed by an older macOS updater cannot create Keychain credentials.
 #[cfg(any(target_os = "macos", test))]
-pub const MACOS_LAUNCHER_RESTART: &str = "The launcher was updated while it was running. Restart the launcher, then sign in with Microsoft again.";
+pub const MACOS_LAUNCHER_RESTART: &str = "The launcher was updated while it was running. Restart the launcher, then sign in with Ely.By again.";
 
 #[cfg(any(target_os = "macos", test))]
 fn macos_keychain_says(code: i32) -> Option<&'static str> {
@@ -2250,6 +2250,8 @@ pub enum SignInState {
     Starting,
     /// Authenticating with username/password.
     Authenticating,
+    /// The account is protected with two-factor authentication: the player's code is needed.
+    TwoFactorNeeded,
     Working(session::Phase),
     Done(Result<Account, String>),
 }
@@ -2258,6 +2260,8 @@ pub enum SignInState {
 pub struct SignIn {
     state: std::sync::Arc<Mutex<SignInState>>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The two-factor code the player typed, and the signal that it is there.
+    two_factor: std::sync::Arc<(Mutex<Option<String>>, std::sync::Condvar)>,
 }
 
 impl SignIn {
@@ -2275,13 +2279,29 @@ impl SignIn {
         use std::sync::atomic::Ordering;
         let state = std::sync::Arc::new(Mutex::new(SignInState::Starting));
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (thread_state, thread_cancel) = (state.clone(), cancel.clone());
+        let two_factor = std::sync::Arc::new((Mutex::new(None), std::sync::Condvar::new()));
+        let (thread_state, thread_cancel, thread_two_factor) =
+            (state.clone(), cancel.clone(), two_factor.clone());
         std::thread::spawn(move || {
             let set = |s| *thread_state.lock().unwrap_or_else(|e| e.into_inner()) = s;
             let result = (|| {
                 let ep = Endpoints::live();
                 set(SignInState::Authenticating);
-                let resp = ely_by_authenticate(&ep, &username, &password)?;
+                let resp = match ely_by_authenticate(&ep, &username, &password) {
+                    Ok(resp) => resp,
+                    Err(e) if ely_by::needs_two_factor(&e) => {
+                        // The account has two-factor authentication on: wait for the player's
+                        // code and try again with it after the password (`password:code`).
+                        set(SignInState::TwoFactorNeeded);
+                        let code = wait_for_two_factor(
+                            &thread_two_factor,
+                            &thread_cancel,
+                        )?;
+                        let with_code = format!("{password}:{code}");
+                        ely_by_authenticate(&ep, &username, &with_code)?
+                    }
+                    Err(e) => return Err(e),
+                };
                 let progress = |phase| set(SignInState::Working(phase));
                 let (account, secrets) = finish_sign_in_with_progress(&ep, resp, &progress)?;
                 progress(session::Phase::Queued);
@@ -2303,7 +2323,11 @@ impl SignIn {
             })();
             set(SignInState::Done(result));
         });
-        Self { state, cancel }
+        Self {
+            state,
+            cancel,
+            two_factor,
+        }
     }
     pub fn state(&self) -> SignInState {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -2311,6 +2335,47 @@ impl SignIn {
     pub fn cancel(&self) {
         self.cancel
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        // Wake the thread if it waits for a two-factor code.
+        let (lock, signal) = &*self.two_factor;
+        let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(String::new());
+        }
+        signal.notify_all();
+    }
+    /// The player's two-factor code, for an account that asked for one.
+    pub fn submit_two_factor(&self, code: String) {
+        let (lock, signal) = &*self.two_factor;
+        let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(code);
+        signal.notify_all();
+    }
+}
+
+/// Waits for the two-factor code the player typed, or gives up when the sign-in is cancelled.
+fn wait_for_two_factor(
+    two_factor: &std::sync::Arc<(Mutex<Option<String>>, std::sync::Condvar)>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<String, String> {
+    use std::sync::atomic::Ordering;
+    let (lock, signal) = &**two_factor;
+    let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Sign-in cancelled.".into());
+        }
+        if let Some(code) = slot.take() {
+            if !code.trim().is_empty() {
+                return Ok(code.trim().to_string());
+            }
+        }
+        let (next, timeout) = signal
+            .wait_timeout(slot, std::time::Duration::from_millis(250))
+            .unwrap_or_else(|e| e.into_inner());
+        slot = next;
+        if timeout.timed_out() && cancel.load(Ordering::Relaxed) {
+            return Err("Sign-in cancelled.".into());
+        }
     }
 }
 

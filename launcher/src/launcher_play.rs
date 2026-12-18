@@ -958,13 +958,42 @@ impl Launcher {
     }
 
     /// Generic Add account and targeted re-sign-in share the Ely.By username/password flow.
+    /// The form collects the credentials: this opens the place where it is.
     pub(crate) fn start_sign_in(&mut self) {
-        self.begin_sign_in(None, String::new(), String::new());
+        self.cancel_sign_in();
+        self.sign_in_target = None;
+        self.page = Page::Settings;
+        // Settings' Accounts section, where the sign-in form is.
+        self.settings_pane
+            .scroll_to_top_of_item(crate::glass_settings::ACCOUNTS_SECTION);
     }
 
     pub(crate) fn re_sign_in(&mut self, uuid: &str) {
         if let Some(account) = self.accounts.find(uuid).cloned() {
-            self.begin_sign_in(Some(account), String::new(), String::new());
+            self.cancel_sign_in();
+            self.sign_in_target = Some(account);
+        }
+    }
+
+    /// The form was filled in and the sign-in button pressed: send the credentials to Ely.By.
+    pub(crate) fn submit_sign_in(&mut self) {
+        let username = self.sign_in_username.text().trim().to_string();
+        let password = self.sign_in_password.take();
+        if username.is_empty() || password.is_empty() {
+            return;
+        }
+        let target = self.sign_in_target.take();
+        self.begin_sign_in(target, username, password);
+    }
+
+    /// The account asked for a two-factor code: give it to the sign-in under way.
+    pub(crate) fn submit_two_factor(&mut self) {
+        let code = self.sign_in_two_factor.take();
+        if code.trim().is_empty() {
+            return;
+        }
+        if let Some(sign_in) = &self.sign_in {
+            sign_in.submit_two_factor(code);
         }
     }
 
@@ -984,6 +1013,9 @@ impl Launcher {
         }
         self.sign_in_state = None;
         self.sign_in_target = None;
+        self.sign_in_username.set(String::new());
+        self.sign_in_password.set(String::new());
+        self.sign_in_two_factor.set(String::new());
     }
 
     pub(crate) fn choose_folder(&mut self, cx: &mut Context<Self>) {

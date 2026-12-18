@@ -689,11 +689,11 @@ impl Launcher {
         horizon_launcher::proxy::announce(self.settings.proxy.clone());
     }
 
-    /// Settings' Microsoft accounts: who is signed in and plays, the sign-in with its code. The
+    /// Settings' Ely.By accounts: who is signed in and plays, the sign-in form. The
     /// rows are numbered from 01; returns them and how many there are.
     pub(crate) fn account_rows(&mut self, cx: &mut Context<Self>) -> (Div, usize) {
         let t = self.theme;
-        let (mut rows, mut n) = self.microsoft_rows(cx);
+        let (mut rows, mut n) = self.ely_by_rows(cx);
         n += 1;
         let (title, detail, action) = self.sign_in_parts(cx);
         rows = rows.child(index_row(
@@ -706,7 +706,7 @@ impl Launcher {
         (rows, n)
     }
 
-    /// The Microsoft accounts signed in here: each one's head, name and state, Play as,
+    /// The Ely.By accounts signed in here: each one's head, name and state, Play as,
     /// Refresh and Sign out.
     pub(crate) fn microsoft_rows(&mut self, cx: &mut Context<Self>) -> (Div, usize) {
         let t = self.theme;
@@ -719,8 +719,8 @@ impl Launcher {
             let mut actions = div().flex().gap(px(4.));
             // No "Play offline" button: clearing the selection means the first
             // account (see `launch_for_game`), so it played online as that
-            // account — and the launcher does not offer offline play on its own
-            // (docs/microsoft-account.md). The playing row needs no action here.
+            // account (the launcher does not offer offline play on its own).
+            // The playing row needs no action here.
             if !plays {
                 let uuid = uuid.clone();
                 actions = actions.child(
@@ -805,9 +805,9 @@ impl Launcher {
                 Some(
                     div()
                         .child(tr(if plays {
-                            "Microsoft account · plays"
+                            "Ely.By account · plays"
                         } else {
-                            "Microsoft account"
+                            "Ely.By account"
                         }))
                         .child(account_status_line(status, progress, &t))
                         .when(!busy, |row| {
@@ -939,7 +939,7 @@ impl Launcher {
     }
 
     /// Adding an Ely.By account, or signing one in again: what the row is called, what is
-    /// happening (authenticating, a problem), and its buttons.
+    /// happening (authenticating, a problem), and the sign-in form.
     pub(crate) fn sign_in_parts(
         &self,
         cx: &mut Context<Self>,
@@ -980,16 +980,26 @@ impl Launcher {
                 .child(div().child(said)),
             _ => detail,
         };
+        // The form is always there (unless the server isn't configured): the player types their
+        // Ely.By credentials and presses Sign in.
         let action = if !configured {
             None
-        } else if let Some(SignInState::Authenticating) = &self.sign_in_state {
-            Some(div().flex().gap(px(4.)).child(
-                div().flex().flex_col().gap(px(6.)).child(tr("Authenticating with Ely.By..."))
-            ).into_any_element())
-        } else if let Some(SignInState::Done(Err(e))) = &self.sign_in_state {
-            Some(div().text_color(t.danger).child(e.clone()).into_any_element())
+        } else if busy {
+            Some(
+                div()
+                    .flex()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(tr("Authenticating with Ely.By…")),
+                    )
+                    .into_any_element(),
+            )
         } else {
-            None
+            Some(self.sign_in_form(cx).into_any_element())
         };
         (tr("Ely.By account").to_string(), detail, action)
     }

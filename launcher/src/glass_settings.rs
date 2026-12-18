@@ -14,6 +14,8 @@ use horizon_theme::glass::{ink, radius};
 
 /// The index of Updates in [`SECTIONS`], for deep-linking straight to Settings → Updates.
 pub(super) const UPDATES_SECTION: usize = 3;
+/// The index of Accounts in [`SECTIONS`], for deep-linking straight to the sign-in form.
+pub(super) const ACCOUNTS_SECTION: usize = 2;
 /// Total number of sections in [`SECTIONS`].
 pub(super) const SECTION_COUNT: usize = SECTIONS.len();
 
@@ -52,8 +54,8 @@ const INDEX: [&[&str]; 10] = [
         "Light",
     ],
     &[
-        "Microsoft account",
-        "Sign in with Microsoft",
+        "Ely.By account",
+        "Sign in with Ely.By",
         "Sign out",
         "Play as",
         "Skin",

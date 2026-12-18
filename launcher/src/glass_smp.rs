@@ -5,7 +5,7 @@
 //! integrated circular Play chip that launches straight into `links.official_server`.
 //! Automatically hides when `links.official_server` is empty and compacts across three
 //! breakpoints (`Wide`, `Medium`, `Slim`) so the top bar never overflows or clips alongside
-//! `Sponsor`, `Search`, and `Account` / `Sign in with Microsoft`.
+//! `Sponsor`, `Search`, and `Account` / `Sign in with Ely.By`.
 use super::*;
 use crate::glass_ui::{self as ui, white, Tone};
 use horizon_theme::glass::{fill, ink};
@@ -19,12 +19,12 @@ pub(crate) const SMP_ONLINE_WORD_WIDTH: f32 = 1420.;
 /// Minimum window width for the compact `SMP · <count>` pill before collapsing to Slim.
 pub(crate) const SMP_MEDIUM_WIDTH: f32 = 1100.;
 /// Minimum window width before the top bar switches to its tight account/sign-in form while the
-/// SMP pill is present, preventing the wide `"Sign in with Microsoft"` button from colliding.
+/// SMP pill is present, preventing the wide `"Sign in with Ely.By"` button from colliding.
 pub(crate) const SMP_TIGHT_WIDTH: f32 = 1080.;
 /// Minimum window width (signed in) to keep the full 230 px `Search…` field beside the SMP pill
 /// and `Sponsor` button; below this, `Search` uses its existing 38 px icon button.
 pub(crate) const SMP_FULL_SEARCH_WIDTH: f32 = 1340.;
-/// Extra horizontal allowance when the wide `"Sign in with Microsoft"` top-bar button is shown.
+/// Extra horizontal allowance when the wide `"Sign in with Ely.By"` top-bar button is shown.
 const SIGNED_OUT_ALLOWANCE: f32 = 100.;
 
 /// Responsive density of the top-bar Horizon SMP direct-launch pill.
@@ -41,7 +41,7 @@ pub(crate) enum SmpPillLayout {
 
 impl SmpPillLayout {
     /// Picks the pill density for `window_width`. When `signed_out` in the non-tight range
-    /// (`>= SMP_TIGHT_WIDTH`), the wider `"Sign in with Microsoft"` top-bar button takes ~100 px
+    /// (`>= SMP_TIGHT_WIDTH`), the wider `"Sign in with Ely.By"` top-bar button takes ~100 px
     /// extra, so the pill steps down one tier earlier to guarantee zero collision.
     pub(crate) fn for_window(window_width: f32, signed_out: bool) -> Self {
         let effective = if signed_out && window_width >= SMP_TIGHT_WIDTH {
@@ -67,7 +67,7 @@ impl SmpPillLayout {
 }
 
 /// Whether the Glass top bar should use the compact 38 px `Search` icon button so the SMP pill,
-/// `Sponsor` button, and `Account` / `Sign in with Microsoft` never collide.
+/// `Sponsor` button, and `Account` / `Sign in with Ely.By` never collide.
 pub(crate) fn topbar_search_compact(
     window_width: f32,
     compact: bool,
@@ -88,9 +88,9 @@ pub(crate) fn topbar_search_compact(
     window_width < threshold
 }
 
-/// Whether the Glass top bar should collapse the account chip / Microsoft sign-in button to
+/// Whether the Glass top bar should collapse the account chip / Ely.By sign-in button to
 /// icons only. When the SMP pill is shown, this kicks in slightly earlier (`1080 px`) so
-/// `"Sign in with Microsoft"` never clips at `1000..1079 px`.
+/// `"Sign in with Ely.By"` never clips at `1000..1079 px`.
 pub(crate) fn topbar_tight(window_width: f32, has_smp: bool) -> bool {
     let threshold = if has_smp { SMP_TIGHT_WIDTH } else { 1000. };
     window_width < threshold

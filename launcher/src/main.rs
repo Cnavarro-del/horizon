@@ -94,6 +94,7 @@ mod servers_page;
 #[cfg(windows)]
 mod setup_page;
 mod shell;
+mod sign_in_form;
 mod shortcut_page;
 mod specimen;
 mod sticky;
@@ -534,6 +535,16 @@ struct Launcher {
     auth_next: u64,
     sign_in: Option<SignIn>,
     sign_in_state: Option<SignInState>,
+    /// The Ely.By sign-in form: the username and password typed, and which field has focus.
+    sign_in_username: line_edit::LineEdit,
+    sign_in_password: line_edit::LineEdit,
+    sign_in_two_factor: line_edit::LineEdit,
+    sign_in_username_focus: FocusHandle,
+    sign_in_password_focus: FocusHandle,
+    sign_in_two_factor_focus: FocusHandle,
+    sign_in_username_focused: bool,
+    sign_in_password_focused: bool,
+    sign_in_two_factor_focused: bool,
     /// What to say when the keychain doesn't keep sign-ins ([`account::no_keychain`]).
     keychain: Option<String>,
     /// Whether an account here owns the game, by the keychain's last answers (the owner gate);

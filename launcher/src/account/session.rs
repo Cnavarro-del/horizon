@@ -355,8 +355,9 @@ pub(super) fn renew_for_game_with(
 }
 
 /// Ely.By session server: what an online-mode server asks to check that a player is who they
-/// say (`hasJoined`), after the client said so (`join`).
-pub const SESSION_SERVER: &str = "https://session.ely.by";
+/// say (`hasJoined`), after the client said so (`join`). Ely.By serves it from the same host as
+/// the auth routes.
+pub const SESSION_SERVER: &str = "https://authserver.ely.by";
 
 /// Prove to a service that `who` owns their Minecraft account the way a client proves it to an
 /// online-mode server: tell Ely.By session server that this account joins `server_id`, a

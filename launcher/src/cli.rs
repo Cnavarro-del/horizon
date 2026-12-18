@@ -747,7 +747,7 @@ enum Cmd {
         #[arg(long)]
         version: Option<String>,
     },
-    /// Start the client (needs a signed-in Microsoft account that owns Minecraft: Java Edition)
+    /// Start the client (needs a signed-in Ely.By account that owns Minecraft: Java Edition)
     Play {
         /// Allow missing original Java asset/data jars to be downloaded from Modrinth
         #[arg(long)]
@@ -882,7 +882,7 @@ enum Cmd {
     Notes { tag: Option<String> },
     /// Show the website, roadmap and documentation links
     Links,
-    /// Microsoft accounts: list them (the default), sign in, sign out, or pick the one that plays
+    /// Ely.By accounts: list them (the default), sign in, sign out, or pick the one that plays
     Account {
         #[command(subcommand)]
         action: Option<AccountCmd>,
@@ -2107,7 +2107,7 @@ fn account_command(action: AccountCmd, as_json: bool) -> Result<(), String> {
                 }));
             } else if accounts.accounts.is_empty() {
                 println!(
-                    "No Microsoft account signed in. Play needs one that owns Minecraft: Java \
+                    "No Ely.By account signed in. Play needs one that owns Minecraft: Java \
                      Edition: horizon-launcher account sign-in"
                 );
             } else {

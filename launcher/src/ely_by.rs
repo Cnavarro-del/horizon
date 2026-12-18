@@ -255,6 +255,16 @@ impl From<String> for ElyByError {
     }
 }
 
+/// Whether the server's answer says the account is protected with two-factor authentication
+/// and a code is needed. Ely.By answers 401 with "Account protected with two factor auth."
+pub fn needs_two_factor(error: &str) -> bool {
+    let lower = error.to_lowercase();
+    lower.contains("two factor")
+        || lower.contains("two-factor")
+        || lower.contains("2fa")
+        || lower.contains("two factor auth")
+}
+
 /// Authenticate with username and password against Ely.By.
 pub fn authenticate(
     ep: &ElyByEndpoints,
@@ -279,10 +289,15 @@ pub fn authenticate(
             return Err(ElyByError::NoProfile);
         }
         Ok(resp)
-    } else if status == 403 {
+    } else if status == 401 || status == 403 {
+        // Ely.By answers 401 for a wrong username or password (403 for some accounts).
         Err(ElyByError::InvalidCredentials(
             str_field(&v, "errorMessage").unwrap_or_else(|| "Invalid username or password".into()),
         ))
+    } else if status == 400 {
+        // A blank field reaches the server as a null credential; say so plainly.
+        let message = str_field(&v, "errorMessage").unwrap_or_else(|| format!("HTTP {status}"));
+        Err(ElyByError::ServerError(message))
     } else {
         Err(ElyByError::ServerError(
             str_field(&v, "errorMessage").unwrap_or_else(|| format!("HTTP {status}")),
@@ -327,7 +342,12 @@ pub fn validate(ep: &ElyByEndpoints, access_token: &str, client_token: &str) -> 
     });
 
     let (status, _) = send_json(request("POST", &format!("{}/auth/validate", ep.auth)), body, "Ely.By auth")?;
-    Ok(status == 204)
+    match status {
+        // The token is good: the server says so with 204 (or 200 on some versions).
+        200 | 204 => Ok(true),
+        401 | 403 => Err(ElyByError::TokenExpired),
+        _ => Ok(false),
+    }
 }
 
 /// Sign out (invalidate tokens on server).
@@ -341,6 +361,10 @@ pub fn signout(ep: &ElyByEndpoints, username: &str, password: &str) -> Result<()
 
     if status == 204 {
         Ok(())
+    } else if status == 401 || status == 403 {
+        Err(ElyByError::InvalidCredentials(
+            str_field(&v, "errorMessage").unwrap_or_else(|| "Invalid username or password".into()),
+        ))
     } else {
         Err(ElyByError::ServerError(
             str_field(&v, "errorMessage").unwrap_or_else(|| format!("HTTP {status}")),
@@ -351,8 +375,9 @@ pub fn signout(ep: &ElyByEndpoints, username: &str, password: &str) -> Result<()
 /// Get profile textures (skins, capes) from the Ely.By skin service.
 /// Returns the Mojang-compatible profile response with textures property.
 pub fn get_profile(ep: &ElyByEndpoints, profile_name: &str) -> Result<Value, ElyByError> {
-    // Ely.By's skin service uses the username, not UUID
-    let url = format!("{}/profile/{}", DEFAULT_SKINS_URL, profile_name);
+    // Ely.By's skin service uses the username, not UUID. `unsigned=false` asks for the
+    // textures with Ely.By's signature, which the online servers check.
+    let url = format!("{}/profile/{}?unsigned=false", DEFAULT_SKINS_URL, profile_name);
     let (status, v) = send_json(request("GET", &url), json!(null), "Ely.By skins")?;
 
     if status == 200 {
@@ -391,15 +416,10 @@ pub fn join_server(
 }
 
 /// Check if the account owns Minecraft (Ely.By may have its own entitlements endpoint).
-/// For now, we assume Ely.By accounts have access if they have a valid profile.
-/// The client_token is required for validate but Ely.By's validate doesn't strictly need it.
+/// Ely.By has no entitlements endpoint like Mojang's: an account that can still validate its
+/// token owns the game, and one whose token the server rejects does not.
 pub fn check_ownership(ep: &ElyByEndpoints, access_token: &str, client_token: &str) -> Result<bool, ElyByError> {
-    // Ely.By doesn't have a standard entitlements endpoint like Mojang.
-    // We consider an account as owning the game if it has a valid profile.
-    // This can be customized based on the specific Ely.By instance.
     validate(ep, access_token, client_token)
-        .map(|_| true)
-        .or(Err(ElyByError::TokenExpired))
 }
 
 /// Secrets stored for an Ely.By account.
@@ -416,7 +436,16 @@ pub struct ElyBySecrets {
 
 impl ElyBySecrets {
     pub fn new(resp: AuthenticateResponse, expires_in: u64) -> Self {
-        let selected = resp.selected_profile.clone().unwrap_or_else(|| resp.available_profiles[0].clone());
+        // The selected profile is the one the server chose; without it, the first available
+        // one (a server that answers with only `availableProfiles`).
+        let selected = resp
+            .selected_profile
+            .clone()
+            .or_else(|| resp.available_profiles.first().cloned())
+            .unwrap_or(Profile {
+                id: String::new(),
+                name: String::new(),
+            });
         Self {
             access_token: resp.access_token,
             client_token: resp.client_token,

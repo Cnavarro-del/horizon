@@ -1,5 +1,38 @@
 //! The blocky look's Play page and crash notice.
 use super::*;
+use horizon_launcher::ely_by;
+
+/// The sign-in button for the blocky look: Ely.By's mark and name, in the primary button face.
+fn ely_by_sign_in_button(id: &'static str, t: &Theme) -> Stateful<Div> {
+    let t = *t;
+    let hover = t.on_face.opacity(0.10);
+    let hover_bg = t.face.blend(hover.opacity(hover.a));
+    keyboard(
+        div()
+            .id(id)
+            .relative()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .gap(px(10.))
+            .h(px(theme::CONTROL))
+            .px(px(14.))
+            .font_family(theme::PIXEL)
+            .text_size(px(15.))
+            .font_weight(FontWeight::MEDIUM)
+            .cursor_pointer()
+            .border_2()
+            .border_color(t.outline)
+            .children(blocks::edges(t.face_bevel, t.face_lip, theme::LIP))
+            .bg(t.face)
+            .hover(move |s| s.bg(hover_bg))
+            .text_color(t.on_face)
+            .child(ely_by::logo(18.))
+            .child(tr("Sign in with Ely.By")),
+        &t,
+    )
+}
 
 impl Launcher {
     pub(crate) fn play_page(&mut self, cx: &mut Context<Self>) -> Div {
@@ -144,7 +177,7 @@ impl Launcher {
                 &[("version", &version)],
             ),
             Some(false) => trf(
-                "Not prepared. Sign in with the Microsoft account that owns Minecraft {version} first.",
+                "Not prepared. Sign in with the Ely.By account that owns Minecraft {version} first.",
                 &[("version", &version)],
             ),
             None => backend::resources_summary(prepared, !silent, &version),
@@ -203,7 +236,7 @@ impl Launcher {
                         cx.notify();
                     })),
                 ),
-            Some(false) => div().child(microsoft::sign_in_button("prepare-sign-in", &t).on_click(
+            Some(false) => div().child(ely_by_sign_in_button("prepare-sign-in", &t).on_click(
                 cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.sign_in_to_play();
                     cx.notify();
@@ -279,19 +312,19 @@ impl Launcher {
         };
         // The top bar shows who plays; a row only when there is something to do about it: no
         // account that owns the game (Play needs one), or offline. The glass look's top bar has
-        // Sign in with Microsoft and says Offline itself.
+        // Sign in with Ely.By and says Offline itself.
         if !t.glass {
             if self.owner == Some(false) {
                 rows = rows.child(index_row(
                     5,
-                    tr("Microsoft account"),
+                    tr("Ely.By account"),
                     Some(
                         div()
                             .child(format!("{}.", tr(account::NEEDS_OWNER)))
                             .into_any_element(),
                     ),
                     Some(
-                        microsoft::sign_in_button("gate-sign-in", &t)
+                        ely_by_sign_in_button("gate-sign-in", &t)
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.sign_in_to_play();
                                 cx.notify();
@@ -306,7 +339,7 @@ impl Launcher {
                     tr("Playing offline"),
                     Some(
                         div()
-                            .child(tr("Online servers need a Microsoft account."))
+                            .child(tr("Online servers need an Ely.By account."))
                             .into_any_element(),
                     ),
                     Some(

@@ -1,5 +1,5 @@
 //! Who plays: the top bar's quick switch (a menu under the account chip) between the signed-in
-//! Microsoft accounts.
+//! Ely.By accounts.
 use super::*;
 
 /// One row in the top-bar account chip menu.
@@ -28,7 +28,7 @@ pub(super) fn account_menu_rows(
                 subtitle: if needs_sign_in {
                     tr("Sign in again")
                 } else {
-                    tr("Microsoft")
+                    tr("Ely.By")
                 },
                 needs_sign_in,
             }
@@ -48,8 +48,8 @@ impl Launcher {
     /// The chip's two lines: the name that plays, and how.
     pub(super) fn who_plays(&self) -> (String, &'static str) {
         match self.accounts.selected() {
-            Some(a) => (a.name.clone(), tr("Microsoft account")),
-            None => (String::new(), tr("Sign in with Microsoft")),
+            Some(a) => (a.name.clone(), tr("Ely.By account")),
+            None => (String::new(), tr("Sign in with Ely.By")),
         }
     }
 
@@ -207,7 +207,7 @@ mod tests {
         assert_eq!(rows.len(), 3);
 
         assert!(!rows[0].needs_sign_in);
-        assert_eq!(rows[0].subtitle, tr("Microsoft"));
+        assert_eq!(rows[0].subtitle, tr("Ely.By"));
         assert_eq!(
             account_menu_subtitle_color(rows[0].needs_sign_in, &t),
             t.muted
@@ -221,7 +221,7 @@ mod tests {
         );
 
         assert!(!rows[2].needs_sign_in);
-        assert_eq!(rows[2].subtitle, tr("Microsoft"));
+        assert_eq!(rows[2].subtitle, tr("Ely.By"));
         assert_eq!(
             account_menu_subtitle_color(rows[2].needs_sign_in, &t),
             t.muted

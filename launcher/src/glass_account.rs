@@ -12,7 +12,7 @@ use horizon_theme::glass::{ink, radius};
 impl Launcher {
     pub(super) fn glass_account(&mut self, cx: &mut Context<Self>) -> Div {
         let wide = self.window_width >= crate::glass_home::WIDE;
-        // Signed out, "who plays" would only repeat the Microsoft card's call to sign in.
+        // Signed out, "who plays" would only repeat the Ely.By card's call to sign in.
         if self.accounts.selected().is_none() {
             return div().child(self.glass_microsoft_card(cx).w_full());
         }
@@ -42,11 +42,11 @@ impl Launcher {
             Some(a) => (
                 Some(a.uuid.clone()),
                 a.name.clone(),
-                (Tone::Live, tr("Microsoft account · online servers too")),
+                (Tone::Live, tr("Ely.By account · online servers too")),
             ),
             None => (
                 None,
-                tr("Sign in with Microsoft").to_string(),
+                tr("Sign in with Ely.By").to_string(),
                 (Tone::Off, tr(account::NEEDS_OWNER)),
             ),
         };
@@ -96,7 +96,7 @@ impl Launcher {
         div().flex().flex_col().child(header)
     }
 
-    /// The Microsoft card: the accounts signed in here, then adding one (the mockup's card).
+    /// The Ely.By card: the accounts signed in here, then adding one (the mockup's card).
     fn glass_microsoft_card(&mut self, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let has_accounts = !self.accounts.accounts.is_empty();
@@ -107,60 +107,31 @@ impl Launcher {
         };
         let (title, detail, action) = self.sign_in_parts(cx);
         let configured = account::ely_by_auth_url().is_some();
-        let idle = self.sign_in_state.is_none()
-            || matches!(self.sign_in_state, Some(SignInState::Done(_)));
+        let busy = matches!(
+            self.sign_in_state,
+            Some(SignInState::Starting | SignInState::Authenticating | SignInState::Working(_))
+        );
         let first = !has_accounts && self.sign_in_target.is_none();
         let heading = if first {
             tr("Play online with your Ely.By account").to_string()
         } else {
             title
         };
-        let note: AnyElement = if first && configured && self.sign_in_state.is_none() {
+        let note: AnyElement = if first && configured && !busy {
             div()
                 .child(tr(
-                    "Sign in with the account that owns Minecraft: Java Edition. Your name and \
-                     skin come along to online servers, like in other launchers.",
+                    "Sign in with the Ely.By account that owns Minecraft: Java Edition. Your name \
+                     and skin come along to online servers, like in other launchers.",
                 ))
                 .into_any_element()
         } else {
             detail.into_any_element()
         };
-        // Adding an account is the mockup's white button; signing one in again, the code and
-        // the waiting keep their own buttons.
-        let button: Option<AnyElement> = if configured && idle && self.sign_in_target.is_none() {
-            Some(
-                keyboard(
-                    div()
-                        .id("glass-sign-in")
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(10.))
-                        .h(px(48.))
-                        .w_full()
-                        .mt(px(24.))
-                        .rounded(px(radius::ROW))
-                        .bg(gpui::white())
-                        // On a light plate, Microsoft's white button keeps an edge.
-                        .when(ui::light(), |d| d.border_1().border_color(ui::white(0.15)))
-                        .cursor_pointer()
-                        .hover(|s| s.opacity(0.9))
-                        .font_family(horizon_theme::glass::FONT)
-                        .text_size(px(15.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(gpui::rgb(0x100a1f))
-                .child(ely_by::logo(18.))
-                .child(tr("Sign in with Ely.By")),
-                    &t,
-                )
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.start_sign_in();
-                    cx.notify();
-                }))
-                .into_any_element(),
-            )
-        } else {
+        // The sign-in form: the player types their Ely.By credentials there.
+        let button: Option<AnyElement> = if configured {
             action.map(|a| div().mt(px(20.)).child(a).into_any_element())
+        } else {
+            None
         };
         div()
             .flex()
@@ -197,8 +168,8 @@ impl Launcher {
                         .mt(px(12.))
                         .line_height(px(18.))
                         .child(tr(
-                            "Ely.By's own page opens in your browser. Horizon never sees your \
-                             password.",
+                            "Your password goes straight to Ely.By and is kept in your system's \
+                             keychain, never in Horizon's settings.",
                         )),
                 )
             })

@@ -400,7 +400,7 @@ pub(super) fn keep_running_through_update() {
         .clear();
 }
 
-/// The player's own name, to let them in on a friends-only server: the Microsoft account that plays.
+/// The player's own name, to let them in on a friends-only server: the Ely.By account that plays.
 fn own_name(accounts: &Accounts) -> Option<String> {
     accounts.selected().map(|a| a.name.clone())
 }
@@ -2601,7 +2601,7 @@ impl Launcher {
                 if accounts {
                     format!(
                         "{} {later}",
-                        tr("On: players must own Minecraft and sign in with Microsoft.")
+                        tr("On: players must own Minecraft and sign in with Ely.By.")
                     )
                 } else {
                     format!(
